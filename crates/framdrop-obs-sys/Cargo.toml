@@ -1,0 +1,11 @@
+[package]
+name = "framdrop-obs-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw unsafe FFI bindings to libobs (the OBS Studio engine)."
+links = "obs"
+
+[build-dependencies]
+bindgen = "0.70"

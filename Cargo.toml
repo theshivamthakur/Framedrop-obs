@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/framdrop-obs-sys",
+    "crates/framdrop-engine",
+    "app",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-or-later" # libobs is GPLv2+; linking against it constrains us
+publish = false
+
+[workspace.dependencies]
+framdrop-obs-sys = { path = "crates/framdrop-obs-sys" }
+framdrop-engine = { path = "crates/framdrop-engine" }
