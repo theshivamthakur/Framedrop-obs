@@ -222,8 +222,7 @@ reads it back / saves a frame. *Exit criterion: a frame proves the engine runs f
 **M1 — Preview window. ✅ DONE (CPU-readback path).** A Slint window shows the
 live composited libobs feed; a UI timer pulls RGBA frames from a raw-video tap and
 an animated source proves it's live. Built on the new `framdrop-engine` safe wrapper
-(Engine/Scene/Source/SceneItem/FrameTap). Run: `scripts\run-m1.ps1` (add
-`--snapshot <path>` to capture a frame and auto-quit). Known non-fatal quirk: a
+(Engine/Scene/Source/SceneItem/FrameTap). Known non-fatal quirk: a
 "Double destroy" is logged at shutdown (libobs-32 main-canvas teardown; exit 0).
 Deferred: zero-copy D3D11→GPU texture interop (currently CPU readback per §7), real
 display-capture source (needs the `win-capture` plugin), proper source lifecycle.
@@ -233,7 +232,7 @@ multiple scenes with click-to-switch (program output follows), per-scene source 
 with visibility toggle + remove, and add buttons for **real display capture**
 (`monitor_capture`, DXGI, fit-to-canvas) and color sources. Engine grew
 `create_source`/`create_display_capture`/`SceneItem` visibility/remove/bounds/
-`Source::name`. Run: `scripts\run-m2.ps1` (`--snapshot <path>` to verify).
+`Source::name`.
 Sources now include **Display Capture** (DXGI), **Color**, **Video Capture / webcam**
 (`win-dshow` → `dshow_input`, auto-selects first device), and **Browser Source**
 (`obs-browser` + CEF 127, via `Engine::create_browser_source`). Browser needs the
@@ -259,20 +258,19 @@ game capture; the shutdown double-destroy (source-lifecycle work).
 **NVENC H.264** (auto-detected on the 4060, x264 fallback wired) + AAC audio →
 `ffmpeg_muxer` → MP4. Verified with ffprobe (H.264 1280×720 + AAC, correct duration).
 Engine grew `start_recording(path, kbps)` + `Recorder` (Drop finalizes the file).
-UI adds a Record/Stop toggle. Run: `scripts\run-m3.ps1` (`--record <path> [secs]`
-headless, or `--snapshot <path>`).
+UI adds a Record/Stop toggle.
 
 > Build note: the `ffmpeg_muxer` and NVENC test run as **separate helper exes**
 > (`obs-ffmpeg-mux.exe`, `obs-nvenc-test.exe`) located via `os_get_executable_path`
-> — they must sit NEXT TO the app binary. `run-m3.ps1` copies them into `target\debug`.
+> — they must sit NEXT TO the app binary. `run-framdrop.ps1` / `package.ps1` copy
+> them next to the app exe.
 
 **M4 — YouTube go-live (manual key). ✅ DONE.** Full RTMP streaming path: program
 output → NVENC/x264 + AAC → `rtmp_output` + `rtmp_custom` service → RTMP. Verified
 by streaming to a local ffmpeg RTMP listener and ffprobing the received H.264+AAC
 stream. UI adds a "Go Live" panel (RTMP URL prefilled to YouTube ingest
 `rtmp://a.rtmp.youtube.com/live2` + stream-key field + Go Live/End toggle). Engine
-grew `start_streaming(server, key, kbps)` + `Streamer`. Run: `scripts\run-m4.ps1`
-(`--stream <url> <key> [secs]` headless). To stream to YouTube: paste the Stream key
+grew `start_streaming(server, key, kbps)` + `Streamer`. To stream to YouTube: paste the Stream key
 from YouTube Studio → Go Live, click Go Live.
 OAuth + YouTube Live API automation is **out of scope for now** (removed from the
 pipeline); the manual-key path above covers go-live.
@@ -280,8 +278,9 @@ pipeline); the manual-key path above covers go-live.
 **M5 — Polish (in progress).** Consolidated **`framdrop`** app with the FRAMEDROP
 matte theme (left scenes/actions panel, center preview + sources + status bar, right
 audio mixer, Settings modal with the Stream key field) — ported to Slint 1.x and
-wired to the engine; the m1–m4 bins remain as milestone references. Run:
-`scripts\run-framdrop.ps1`.
+wired to the engine. Run: `scripts\run-framdrop.ps1`. (The m0–m4 milestone
+prototype bins were removed once the work was consolidated into `framdrop`; see
+git history if you need them.)
 
 Preview perf fix: the frame tap now requests **RGBA** (no per-pixel BGRA→RGBA swap),
 reuses its buffer (no per-frame alloc), and taps at **30 fps** via the frame-rate
@@ -339,8 +338,9 @@ cmake -S vendor/obs-src -B vendor/obs-src/build_x64 -G "Visual Studio 18 2026" -
 # 2. Build just what M0 needs
 cmake --build vendor/obs-src/build_x64 --config RelWithDebInfo `
   --target libobs libobs-d3d11 image-source --parallel
-# 3. Build the Rust bindings + spike and run it
-scripts\run-m0.ps1
+# 3. Build the Rust bindings + run the app (the standalone M0 spike bin was
+#    removed after consolidation; run-framdrop.ps1 exercises the same libobs init)
+scripts\run-framdrop.ps1
 ```
 Notes captured during M0 (gotchas for the engine wrapper):
 - One vendored patch: `cmake/windows/buildspec.cmake` fetches `prebuilt qt6` (not `cef`),

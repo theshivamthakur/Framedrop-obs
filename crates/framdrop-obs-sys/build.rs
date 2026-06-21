@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Build script for `framdrop-obs-sys`.
 //!
 //! Generates raw Rust bindings from the libobs C headers and links against the
@@ -46,6 +47,12 @@ fn main() {
         .allowlist_function("obs_.*")
         .allowlist_function("gs_.*")
         .allowlist_function("bnum_allocs") // libobs memory-leak counter
+        // Proc-handler + calldata: needed to invoke an output's "save" procedure
+        // (replay buffer) — these live in callback/proc.h, not the obs_ prefix.
+        .allowlist_function("proc_handler_.*")
+        .allowlist_function("calldata_.*")
+        .allowlist_type("calldata.*")
+        .allowlist_type("proc_handler.*")
         .allowlist_type("obs_.*")
         .allowlist_type("gs_.*")
         .allowlist_var("OBS_.*")
