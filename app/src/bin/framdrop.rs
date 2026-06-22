@@ -18,13 +18,37 @@
 // output is visible during development (run-framdrop.ps1).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Submodules live in the `framdrop/` subdirectory. Because this file is the
+// binary's crate root, a plain `mod x;` would be looked up as a sibling in
+// `src/bin/` (where each loose .rs becomes its own binary target), so each
+// module path is pinned explicitly into the subdirectory.
+#[path = "framdrop/config.rs"]
+mod config;
+#[path = "framdrop/gpu_preview.rs"]
+mod gpu_preview;
+#[path = "framdrop/hotkeys.rs"]
+mod hotkeys;
+#[path = "framdrop/model.rs"]
+mod model;
+#[path = "framdrop/scenes.rs"]
+mod scenes;
+#[path = "framdrop/ui.rs"]
+mod ui;
+#[path = "framdrop/view.rs"]
+mod view;
+
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use framdrop_engine::{EncoderConfig, Engine, FrameTap, Preview, PreviewState, Recorder, ReplayBuffer, Scene, SceneItem, Source, Streamer, Transition, VideoConfig, Volmeter};
-use serde::{Deserialize, Serialize};
+use framdrop_engine::{Engine, Preview, Transition, VideoConfig, Volmeter};
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
+
+use config::*;
+use model::*;
+use scenes::*;
+use ui::*;
+use view::*;
 
 const W: u32 = 1280;
 const H: u32 = 720;
@@ -37,2803 +61,1242 @@ const YT_INGEST: &str = "rtmp://a.rtmp.youtube.com/live2";
 
 const INTER_TTF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/Inter.ttf"));
 
-slint::slint! {
-    import { LineEdit, ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
+/// The built-in source kinds offered by the "Add Source" picker:
+/// (id, display name, description, icon stroke-path, category). `id` is what
+/// [`add_source_kind`] dispatches on; categories drive the picker's sidebar
+/// ("standard" / "devices" / "general"). Scenes are listed separately (dynamic).
+const SOURCE_CATALOG: &[(&str, &str, &str, &str, &str)] = &[
+    ("display", "Display Capture", "Capture your entire monitor.",
+        "M3 5h18v12H3z M9 21h6 M12 17v4", "standard"),
+    ("window", "Window Capture", "Capture a specific application window.",
+        "M3 5h18v14H3z M3 9h18 M6 7h.01 M9 7h.01", "standard"),
+    ("game", "Game Capture", "High-performance capture for 3D games.",
+        "M7 8h10a4 4 0 014 4 4 4 0 01-4 4 3 3 0 01-2-1l-1-1H9l-1 1a3 3 0 01-2 1 4 4 0 01-4-4 4 4 0 014-4z M7 11v3 M5.5 12.5h3 M15 11.5v.01 M17 13.5v.01", "standard"),
+    ("video", "Video Capture Device", "Webcams, capture cards, or cameras.",
+        "M3 8h11v8H3z M14 10l6-2v8l-6-2", "devices"),
+    ("image", "Image", "Display static images (PNG, JPG, GIF).",
+        "M3 5h18v14H3z M7 14l3-3 4 4 4-5", "general"),
+    ("slideshow", "Image Slideshow", "Cycle a folder of images (overlays, sponsors).",
+        "M5 7h11v10H5z M18 9h2v8h-12 M9 12l2-2 2 2 2-3", "general"),
+    ("media", "Media Source", "Play local video/audio files (MP4, MP3).",
+        "M4 4h16v16H4z M10 9l5 3-5 3z", "general"),
+    ("text", "Text", "Custom text with styling and fonts.",
+        "M5 6h14 M12 6v12 M9 18h6", "general"),
+    ("color", "Color Source", "A solid color background block.",
+        "M5 5h14v14H5z", "general"),
+    ("browser", "Browser Source", "Web pages and interactive HTML overlays.",
+        "M12 3a9 9 0 100 18 9 9 0 000-18z M3 12h18 M12 3c-3 3-3 15 0 18 M12 3c3 3 3 15 0 18", "general"),
+];
 
-    export global Theme {
-        out property <color> bg-base: #090909;
-        out property <color> bg-panel: #121212;
-        out property <color> bg-card: #171717;
-        out property <color> bg-row: #1e1e1e;
-        out property <color> border-panel: #222222;
-        out property <color> emerald-main: #00d68f;
-        out property <color> active-item: #12251d;
-        out property <color> slider-blue: #4db8ff;
-        out property <color> text-main: #e0e0e0;
-        out property <color> text-muted: #808080;
-    }
+/// Icon for a nested-scene entry in the picker.
+const SCENE_ICON: &str = "M4 6h16v12H4z M4 10h16";
 
-    struct SceneRow { name: string, active: bool }
-    struct SourceRow { name: string, visible: bool, locked: bool, selected: bool }
-    struct AudioRow { name: string, muted: bool, volume: float }
-    // kind: 0=float, 1=int, 2=bool, 3=list
-    struct PropRow { key: string, label: string, kind: int, value: float, min: float, max: float, step: float, options: [string], suffix: string, value-text: string }
-
-    component Divider inherits Rectangle { background: Theme.border-panel; }
-
-    // Vector icon (stroke-based, 24x24 viewbox) — no font dependency.
-    component Ico inherits Path {
-        in property <brush> c: Theme.text-muted;
-        width: 16px; height: 16px;
-        stroke: c; stroke-width: 2px; fill: transparent;
-        viewbox-width: 24; viewbox-height: 24;
-    }
-
-    // A flat icon button.
-    component IconBtn inherits Rectangle {
-        in property <string> cmds;
-        in property <brush> c: Theme.text-muted;
-        callback clicked;
-        width: 26px; height: 24px; border-radius: 3px;
-        Ico { commands: root.cmds; c: root.c; }
-        TouchArea { clicked => { root.clicked(); } }
-    }
-
-    // A custom horizontal slider (track + fill + thumb) so it can take the brand
-    // colors (blue for audio, green for filters). `pos` mirrors the bound value
-    // but drives the thumb locally while dragging for a responsive feel.
-    component HSlider inherits Rectangle {
-        in property <float> minimum: 0;
-        in property <float> maximum: 100;
-        in property <float> value;
-        in property <brush> fill: Theme.slider-blue;
-        callback changed(float);
-        in-out property <float> pos: root.value;
-        property <float> frac: root.maximum > root.minimum
-            ? clamp((root.pos - root.minimum) / (root.maximum - root.minimum), 0, 1) : 0;
-        height: 16px;
-        Rectangle {
-            y: (parent.height - 5px) / 2; height: 5px; width: 100%;
-            background: #222222; border-radius: 2.5px;
-            Rectangle {
-                x: 0; y: 0; height: 100%; width: parent.width * root.frac;
-                background: root.fill; border-radius: 2.5px;
-            }
-        }
-        Rectangle {
-            width: 14px; height: 14px; border-radius: 7px;
-            background: root.fill; border-width: 2px; border-color: #000000;
-            y: (parent.height - 14px) / 2;
-            x: (root.width - 14px) * root.frac;
-        }
-        ta := TouchArea {
-            property <bool> down;
-            pointer-event(e) => {
-                if (e.kind == PointerEventKind.down) { self.down = true; root.apply-x(self.mouse-x); }
-                if (e.kind == PointerEventKind.up) { self.down = false; }
-            }
-            moved => { if (self.down) { root.apply-x(self.mouse-x); } }
-        }
-        function apply-x(mx: length) {
-            root.pos = clamp(root.minimum + (mx / root.width) * (root.maximum - root.minimum),
-                root.minimum, root.maximum);
-            root.changed(root.pos);
+/// Build the filtered picker rows from the catalog + existing scenes, honoring the
+/// active category and search text, and push them (with the count + reset selection)
+/// into the UI. The scene currently being edited is omitted so it can't nest itself.
+fn refresh_add_rows(ui: &AppWindow, app: &App) {
+    let cat = app.add_category.as_str();
+    let q = app.add_search.to_lowercase();
+    let mut rows: Vec<AddSrcRow> = Vec::new();
+    if cat != "scenes" {
+        for (id, name, desc, d, c) in SOURCE_CATALOG {
+            if cat != "all" && cat != *c { continue; }
+            if !q.is_empty()
+                && !name.to_lowercase().contains(&q)
+                && !desc.to_lowercase().contains(&q) { continue; }
+            rows.push(AddSrcRow {
+                id: SharedString::from(*id), name: SharedString::from(*name),
+                desc: SharedString::from(*desc), d: SharedString::from(*d), is_scene: false,
+            });
         }
     }
-
-    // A labelled settings row: right-aligned label + a control (passed as child).
-    component SettingField inherits HorizontalLayout {
-        in property <string> label;
-        spacing: 14px;
-        Text { text: root.label; width: 150px; color: Theme.text-main; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
-        @children
+    if cat == "all" || cat == "scenes" {
+        let edit = app.edit_idx();
+        for (i, s) in app.scenes.iter().enumerate() {
+            if i == edit { continue; } // a scene can't be nested into itself
+            if !q.is_empty() && !s.name.to_lowercase().contains(&q) { continue; }
+            rows.push(AddSrcRow {
+                id: SharedString::from(s.name.as_str()),
+                name: SharedString::from(s.name.as_str()),
+                desc: SharedString::from("Existing scene"),
+                d: SharedString::from(SCENE_ICON), is_scene: true,
+            });
+        }
     }
+    let count = rows.len();
+    ui.set_add_rows(std::rc::Rc::new(VecModel::from(rows)).into());
+    ui.set_add_count(SharedString::from(
+        format!("{count} item{}", if count == 1 { "" } else { "s" }).as_str(),
+    ));
+    ui.set_add_selected(-1);
+    ui.set_add_sel_name(SharedString::from("No source selected"));
+    ui.set_add_sel_cat(SharedString::from("—"));
+    ui.set_add_can_add(false);
+}
 
-    // A section heading inside a settings tab.
-    component SettingHead inherits Rectangle {
-        in property <string> label;
-        height: 30px;
-        Text { x: 0; text: root.label; color: Theme.emerald-main; font-size: 11px; font-weight: 700; letter-spacing: 1px; vertical-alignment: bottom; }
-        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border-panel; }
+/// Add a built-in source of the given kind to the scene currently being edited,
+/// inserting it at the front of the z-order (OBS convention: list index 0 = front).
+/// File-backed kinds (media/image) open a file picker, the slideshow opens a
+/// folder picker; all no-op if cancelled or (slideshow) the folder has no images.
+fn add_source_kind(app: &mut App, kind: &str) {
+    let a = app.edit_idx();
+    let before = app.scenes[a].items.len();
+    let full = (0.0_f32, 0.0_f32, app.canvas_w as f32, app.canvas_h as f32);
+    if kind == "display" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Display Capture {n}");
+        let src = app.engine.create_display_capture(&name);
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        item.set_box(full.0, full.1, full.2, full.3);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "window" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Window Capture {n}");
+        let src = app.engine.create_window_capture(&name); // capture_audio on → scene-mixed
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        item.set_box(full.0, full.1, full.2, full.3);
+        let linked = app.add_embedded_audio(src, &name);
+        app.scenes[a].items.insert(0, ItemModel { name: name.clone(), item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "game" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Game Capture {n}");
+        let src = app.engine.create_game_capture(&name); // capture_audio on → scene-mixed, auto-synced
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        item.set_box(full.0, full.1, full.2, full.3);
+        let linked = app.add_embedded_audio(src, &name);
+        app.scenes[a].items.insert(0, ItemModel { name: name.clone(), item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "video" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Virtual Camera {n}");
+        let src = app.engine.create_video_capture(&name);
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        let (bx, by, bw, bh) = (320.0, 180.0, 640.0, 360.0);
+        item.set_box(bx, by, bw, bh);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "text" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Text {n}");
+        let src = app.engine.create_text_source(&name, "Sample Text");
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        let (bx, by, bw, bh) = (200.0, 120.0, 760.0, 160.0);
+        item.set_box(bx, by, bw, bh);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "browser" {
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("Browser Source {n}");
+        let src = app.engine.create_browser_source(&name, "https://obsproject.com", 1280, 720);
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        item.set_box(full.0, full.1, full.2, full.3);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "media" {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Media", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "mp3", "aac", "m4a", "wav", "ogg"])
+            .pick_file()
+        {
+            let p = path.to_string_lossy().to_string();
+            let n = app.scenes[a].items.len() + 1;
+            let name = format!("Media Source {n}");
+            let src = app.engine.create_media_source(&name, &p);
+            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+            item.set_box(full.0, full.1, full.2, full.3);
+            // A video/media file carries audio: surface it in the mixer (scene-mixed,
+            // so it follows the clip's playback) so its volume is adjustable (#3-style).
+            let linked = app.add_embedded_audio(src, &name);
+            app.scenes[a].items.insert(0, ItemModel { name: name.clone(), item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+            app.selected = 0;
+        }
+    } else if kind == "image" {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+            .pick_file()
+        {
+            let p = path.to_string_lossy().to_string();
+            let n = app.scenes[a].items.len() + 1;
+            let name = format!("Image {n}");
+            let src = app.engine.create_image_source(&name, &p);
+            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+            let (bx, by, bw, bh) = (240.0, 135.0, 800.0, 450.0);
+            item.set_box(bx, by, bw, bh);
+            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+            app.selected = 0;
+        }
+    } else if kind == "slideshow" {
+        // Pick a folder and enumerate its image files (sorted) into one slideshow
+        // source. The slideshow plugin stores the individual paths, so persistence
+        // is automatic via settings_json — no folder re-scan on restore.
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            const EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "webp"];
+            let mut files: Vec<String> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| EXTS.contains(&x.to_lowercase().as_str()))
+                    .unwrap_or(false))
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            files.sort();
+            if !files.is_empty() {
+                let n = app.scenes[a].items.len() + 1;
+                let name = format!("Slideshow {n}");
+                let src = app.engine.create_slideshow_source(&name, &files);
+                let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+                item.set_box(full.0, full.1, full.2, full.3);
+                app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+                app.selected = 0;
+            }
+        }
+    } else if kind == "color" {
+        let color = PALETTE[(app.color_n as usize) % PALETTE.len()];
+        app.color_n += 1; let name = format!("Color {}", app.color_n);
+        let src = app.engine.create_color_source(&name, color, 480, 320);
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        let off = (app.color_n as f32) * 40.0;
+        let (bx, by, bw, bh) = (80.0 + off, 80.0 + off, 480.0, 320.0);
+        item.set_box(bx, by, bw, bh);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
     }
+    // Record for undo only if an item was actually added (some kinds open a file
+    // picker that may be cancelled). New sources insert at the front (index 0).
+    if app.scenes[a].items.len() > before {
+        let src = app.scenes[a].items[0]._source.as_raw();
+        push_undo(app, UndoOp::AddSource { scene: a, src });
+    }
+}
 
-    export component AppWindow inherits Window {
-        in property <image> frame;
-        in property <bool> has-frame;
-        in property <[SceneRow]> scenes;
-        in property <[SourceRow]> sources;
-        in property <string> active-scene-name;
-        in property <bool> recording;
-        in property <bool> streaming;
-        // True while the live stream is retrying a dropped connection.
-        in property <bool> reconnecting: false;
-        // True while a stopped recording/stream is still flushing to disk/RTMP.
-        in property <bool> finalizing: false;
-        in property <string> stat-rec;
-        in property <string> stat-live;
-        // Live status-bar readouts (program fps, render lag, dropped-frame %, bitrate).
-        in property <string> stat-fps: "0.00 fps";
-        in property <string> stat-dropped: "Dropped: 0 (0.0%)";
-        in property <string> stat-bitrate: "kb/s: 0";
-        in property <bool> stat-dropped-warn: false;
-        // Transient toast/banner (start/stop errors, reconnect notices).
-        in-out property <string> toast-msg;
-        in property <bool> toast-error: false;
-        in-out property <string> rtmp-server;
-        in-out property <string> stream-key;
-        // Selected source transform box (canvas coords) for the preview overlay.
-        in property <bool> has-sel;
-        in-out property <float> sel-x;
-        in-out property <float> sel-y;
-        in-out property <float> sel-w;
-        in-out property <float> sel-h;
+/// Nest an existing scene (by name) as a source in the scene being edited — OBS's
+/// "add existing scene". The nested item aliases the other scene's source; it must
+/// be detached with `SceneItem::remove` only (see [`framdrop_engine::Scene::as_source`]),
+/// which the delete paths handle by skipping `release_source` for `scene`-type items.
+fn add_scene_source(app: &mut App, scene_name: &str) {
+    let a = app.edit_idx();
+    // Resolve the target scene; never nest a scene into itself.
+    let nested = match app.scenes.iter().position(|s| s.name == scene_name) {
+        Some(i) if i != a => app.scenes[i].scene,
+        _ => return,
+    };
+    let src = nested.as_source();
+    let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+    let full = (0.0_f32, 0.0_f32, app.canvas_w as f32, app.canvas_h as f32);
+    item.set_box(full.0, full.1, full.2, full.3);
+    app.scenes[a].items.insert(0, ItemModel {
+        name: scene_name.to_string(), item, locked: false,
+        bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None,
+        is_group: false, parent: None, collapsed: false, group_scene: None, _source: src,
+    });
+    app.selected = 0;
+    push_undo(app, UndoOp::AddSource { scene: a, src: src.as_raw() });
+}
 
-        // GPU preview (#15): when true, an embedded obs_display child window draws
-        // the live program GPU-side over `pv`, so the CPU Image + Slint transform
-        // overlay are suppressed. `pv` reports its window-relative geometry (logical
-        // px) so Rust can place/resize the child window to match the layout.
-        in property <bool> gpu-preview: false;
-        out property <length> pv-x: pv.absolute-position.x;
-        out property <length> pv-y: pv.absolute-position.y;
-        out property <length> pv-w: pv.width;
-        out property <length> pv-h: pv.height;
-        // Studio-mode PREVIEW pane geometry (the second obs_display child window).
-        out property <length> pp-x: pp.absolute-position.x;
-        out property <length> pp-y: pp.absolute-position.y;
-        out property <length> pp-w: pp.width;
-        out property <length> pp-h: pp.height;
-        // A Win32 child window always paints on top of the Slint surface ("airspace"),
-        // so the child HWND must hide whenever a modal/menu overlaps the preview.
-        // The add-source menu now lives inside the sources panel (scrollable) and no
-        // longer overlaps the preview, so it is NOT in this list — opening it must not
-        // black out the live preview.
-        out property <bool> preview-occluded:
-            root.show-props || root.show-filter-props || root.show-add-filter
-            || root.show-confirm || root.show_settings
-            || root.show-add-audio;
+/// Everything needed to recreate one scene item in another scene (#25 duplicate,
+/// and undo of a delete). `scene_src` is only meaningful for nested-scene items
+/// (`type_id == "scene"`), where the copy re-references the same scene source
+/// rather than cloning it.
+pub(crate) struct ItemDesc {
+    name: String,
+    type_id: String,
+    settings: String,
+    filters: Vec<framdrop_engine::FilterSnapshot>,
+    bx: f32, by: f32, bw: f32, bh: f32,
+    crop: (i32, i32, i32, i32),
+    visible: bool,
+    locked: bool,
+    linked: bool,
+    // Source groups (#24): is_group marks a group header; parent names the group
+    // this item belongs to (children); collapsed is the group's UI state.
+    is_group: bool,
+    parent: Option<String>,
+    collapsed: bool,
+    scene_src: framdrop_engine::Source,
+}
 
-        callback switch-scene(int);
-        callback add-scene();
-        callback delete-scene(int);
-        callback select-source(int);
-        callback toggle-source-visible(int);
-        callback toggle-source-lock(int);
-        callback delete-source(int);
-        callback reorder-source(int, float); // (from-index, delta-in-rows)
-        callback remove-selected();
-        callback move-up();
-        callback move-down();
-        callback add-source(string);
-        callback toggle-record();
-        callback toggle-stream();
-        callback nudge-source(float, float);
-        callback resize-source(float, float);
-        // Audio mixer (dynamic). audio-levels animates independently of the rows
-        // so the meter updates without disrupting the volume sliders.
-        in property <[AudioRow]> audio-sources;
-        in property <[float]> audio-levels;
-        property <bool> show-add-audio: false;
-        callback add-audio(string);
-        callback set-audio-volume(int, float);
-        callback toggle-audio-mute(int);
-        callback remove-audio(int);
-        callback open-audio-props(int);
-        // Audio monitoring (#9), per-source sync offset + push-to-talk (#10).
-        // These edit the source backing the open properties modal (audio sources).
-        in-out property <int> prop-monitor: 0;   // 0 off / 1 monitor / 2 monitor+output
-        in-out property <int> prop-sync: 0;       // sync offset, ms
-        in-out property <bool> prop-ptt: false;   // push-to-talk (hold Right Ctrl)
-        callback set-monitoring(int);
-        callback set-sync-offset(float);
-        callback set-ptt(bool);
+/// Snapshot a scene item's full state for duplication.
+fn snapshot_item(it: &ItemModel) -> ItemDesc {
+    ItemDesc {
+        name: it.name.clone(),
+        type_id: it._source.type_id(),
+        settings: it._source.settings_json(),
+        filters: it._source.filters_detailed(),
+        bx: it.bx, by: it.by, bw: it.bw, bh: it.bh,
+        crop: it.item.crop(),
+        visible: it.item.is_visible(),
+        locked: it.locked,
+        linked: it.linked_audio.is_some(),
+        is_group: it.is_group,
+        parent: it.parent.clone(),
+        collapsed: it.collapsed,
+        scene_src: it._source,
+    }
+}
 
-        // Studio mode + transitions (#11). Scene switches run through a transition
-        // source on the program channel; studio mode defers the swap to "Take".
-        in property <bool> studio-mode: false;
-        in-out property <int> preview-index: 0;
-        in-out property <[string]> transitions: ["Cut", "Fade"];
-        in-out property <int> transition-index: 1;
-        in-out property <string> transition-ms: "300";
-        callback set-studio-mode(bool);
-        callback set-transition(int);
-        callback set-transition-ms(string);
-        callback take-transition();
+/// Whether `name` is already used by a scene, scene item, or audio source. libobs
+/// source names share one global namespace, so a duplicate must get a fresh name.
+fn name_taken(app: &App, name: &str) -> bool {
+    app.scenes.iter().any(|s| s.name == name || s.items.iter().any(|it| it.name == name))
+        || app.audio.iter().any(|a| a.name == name)
+}
 
-        // Replay buffer (#13): keep the last N seconds, save a clip on demand.
-        in property <bool> replay-active: false;
-        callback toggle-replay();
-        callback save-replay();
+/// A unique source/scene name based on `base` ("X copy", "X copy 2", …).
+fn unique_name(app: &App, base: &str) -> String {
+    let first = format!("{base} copy");
+    if !name_taken(app, &first) { return first; }
+    let mut n = 2;
+    loop {
+        let cand = format!("{base} copy {n}");
+        if !name_taken(app, &cand) { return cand; }
+        n += 1;
+    }
+}
 
-        // Customizable global hotkeys (#12). Each string is the current binding label;
-        // hk-listening holds the action id (1..5) currently capturing a new key combo.
-        in property <string> hk-stream: "Ctrl + Shift + S";
-        in property <string> hk-record: "Ctrl + Shift + R";
-        in property <string> hk-mute: "Ctrl + Shift + M";
-        in property <string> hk-replay: "Ctrl + Shift + B";
-        in property <string> hk-ptt: "RCtrl";
-        in property <int> hk-listening: 0;
-        in-out property <bool> hotkeys-enabled: true;
-        callback rebind-hotkey(int);
-        callback set-hotkeys-enabled(bool);
-        // Per-source properties modal.
-        callback open-props();
-        callback apply-props();
-        callback pick-prop-option(int);
-        callback pick-image();
-        callback pick-media();
-        callback set-media-loop(bool);
-        in-out property <bool> show-props: false;
-        in property <string> prop-type;
-        in-out property <string> prop-url;
-        in-out property <string> prop-text;
-        in property <string> prop-file;
-        in-out property <bool> prop-loop;
-        in property <[string]> prop-options;
-        in-out property <int> prop-index;
-        in property <[string]> prop-filters;
-        callback add-filter(string);
-        callback remove-filter(int);
-        callback open-filter-props(int);
-        // Generic per-filter property editor.
-        in-out property <bool> show-filter-props: false;
-        in property <string> filter-prop-title;
-        in property <[PropRow]> filter-props;
-        in property <bool> nvafx-available: false;
-        callback set-prop(string, float);
-        // Two-pane Filters modal state (managed in Slint).
-        in-out property <int> filter-sel: -1;
-        property <bool> show-add-filter: false;
+/// Re-sync libobs z-order to the list order for scene `i` (list index 0 = front).
+/// Only top-level entries (groups + ungrouped sources) are ordered in the parent
+/// scene; group children keep their own order inside their sub-scene (#24).
+fn resync_zorder(app: &App, i: usize) {
+    let top: Vec<framdrop_engine::SceneItem> =
+        app.scenes[i].items.iter().filter(|it| it.parent.is_none()).map(|it| it.item).collect();
+    let n = top.len();
+    for (k, it) in top.iter().enumerate() {
+        it.set_order_position((n - 1 - k) as i32);
+    }
+}
 
-        // In-app confirm modal (replaces native dialogs, which can stall the
-        // event loop / hide behind the window). `confirm-yes` runs the action.
-        in-out property <bool> show-confirm: false;
-        in property <string> confirm-msg;
-        callback confirm-yes();
-
-        in-out property <bool> show_settings: false;
-        property <bool> show_add_menu: false;
-        in-out property <string> active_settings_tab: "stream";
-        // Output settings (wired to the engine on Apply).
-        in-out property <string> video-bitrate: "8000";
-        in-out property <string> rec-folder;
-        in-out property <[string]> rec-formats: ["mp4", "mkv", "flv", "mov"];
-        in-out property <int> rec-format-index: 0;
-        in-out property <[string]> stream-services: ["YouTube — RTMPS", "Custom RTMP"];
-        in-out property <int> stream-service-index: 0;
-        // Output encode settings.
-        in-out property <[string]> audio-bitrates: ["96", "128", "160", "192", "256", "320"];
-        in-out property <int> audio-bitrate-index: 2;
-        in-out property <[string]> encoders: ["Auto (NVENC → x264)", "NVIDIA NVENC H.264", "Software (x264)"];
-        in-out property <int> encoder-index: 0;
-        in-out property <[string]> rate-controls: ["CBR", "VBR", "CQP"];
-        in-out property <int> rate-control-index: 0;
-        in-out property <string> keyint-sec: "2";
-        in-out property <string> cq-level: "23";
-        in-out property <[string]> presets: ["Performance", "Balanced", "Quality", "Max Quality"];
-        in-out property <int> preset-index: 2;
-        // Video settings.
-        in-out property <[string]> resolutions: ["1920 × 1080", "1600 × 900", "1280 × 720", "854 × 480", "640 × 360"];
-        in-out property <int> base-res-index: 2;
-        in-out property <int> out-res-index: 2;
-        in-out property <[string]> fps-options: ["30", "48", "60"];
-        in-out property <int> fps-index: 2;
-        in-out property <[string]> downscales: ["None", "Bilinear", "Bicubic", "Lanczos", "Area"];
-        in-out property <int> downscale-index: 0;
-        // Audio settings.
-        in-out property <[string]> sample-rates: ["44.1 kHz", "48 kHz"];
-        in-out property <int> sample-rate-index: 1;
-        in-out property <[string]> channel-options: ["Mono", "Stereo"];
-        in-out property <int> channels-index: 1;
-        // General app behavior.
-        in-out property <bool> auto-record-with-stream: false;
-        in-out property <bool> confirm-before-stop: false;
-        // Live canvas dims (drive the preview mapping; updated on video reconfig).
-        in-out property <float> canvas-w: 1280;
-        in-out property <float> canvas-h: 720;
-        // Status line shown in the settings footer (errors / confirmations).
-        in-out property <string> settings-status;
-        callback pick-rec-folder();
-        callback apply-settings();
-
-        preferred-width: 1280px;
-        preferred-height: 720px;
-        min-width: 1000px;
-        min-height: 640px;
-        title: "FRAMEDROP";
-        // Runtime window/taskbar icon (the embedded .exe icon is set in build.rs).
-        icon: @image-url("../../assets/icon-256.png");
-        background: Theme.bg-base;
-        default-font-family: "Inter";
-
-        VerticalLayout {
-        // ===================== TOP TITLE BAR =====================
-        Rectangle {
-            height: 46px; background: Theme.bg-base;
-            HorizontalLayout {
-                padding-left: 22px; padding-right: 20px; spacing: 0; alignment: start;
-                Text { text: "FRAME"; font-size: 17px; font-weight: 800; color: Theme.emerald-main; letter-spacing: 3px; vertical-alignment: center; }
-                Text { text: "DROP"; font-size: 17px; font-weight: 800; color: Theme.text-main; letter-spacing: 3px; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
-                if root.streaming : HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.reconnecting ? #e0a060 : Theme.emerald-main; y: (parent.height - 8px)/2; }
-                    Text { text: root.reconnecting ? "RECONNECTING…" : "LIVE"; color: root.reconnecting ? #e0a060 : Theme.emerald-main; font-size: 11px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                }
-                if root.recording : HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle { width: 18px; }
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #e06060; y: (parent.height - 8px)/2; }
-                    Text { text: "REC"; color: #e06060; font-size: 11px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                }
-                // Shown after stopping, while the file/stream is still flushing.
-                if root.finalizing && !root.recording && !root.streaming : HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle { width: 18px; }
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #e0a060; y: (parent.height - 8px)/2; }
-                    Text { text: "FINALIZING…"; color: #e0a060; font-size: 11px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                }
-            }
+/// The flat-list range `[start, end)` covering the item at `i` plus, if it's a
+/// group, its trailing children block (#24).
+fn block_range(items: &[ItemModel], i: usize) -> (usize, usize) {
+    if items[i].is_group {
+        let name = items[i].name.clone();
+        let mut end = i + 1;
+        while end < items.len() && items[end].parent.as_deref() == Some(name.as_str()) {
+            end += 1;
         }
-        Divider { height: 1px; }
-        HorizontalLayout {
-            // ===================== LEFT PANEL =====================
-            Rectangle {
-                width: 260px; background: Theme.bg-panel;
-                VerticalLayout {
-                    VerticalLayout {
-                        padding: 16px; spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "SCENES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; letter-spacing: 1px; vertical-alignment: center; }
-                            Rectangle { horizontal-stretch: 1; }
-                            IconBtn { cmds: "M12 5V19 M5 12H19"; c: Theme.emerald-main; clicked => { root.add-scene(); } }
-                        }
-                        Rectangle { height: 6px; }
-                        for s[i] in root.scenes : Rectangle {
-                            property <bool> is-preview: root.studio-mode && i == root.preview-index;
-                            height: 38px; border-radius: 3px;
-                            background: s.active ? Theme.bg-row : (is-preview ? #1a1712 : transparent);
-                            Rectangle { width: 3px; height: parent.height; x: 0; background: s.active ? Theme.emerald-main : (is-preview ? #e0a060 : transparent); }
-                            Text { x: 16px; width: parent.width - 80px; overflow: elide; text: s.name; color: s.active ? Theme.emerald-main : (is-preview ? #e0a060 : Theme.text-muted); font-weight: 500; vertical-alignment: center; }
-                            srow-ta := TouchArea { clicked => { root.switch-scene(i); } }
-                            // PGM / PRE tags when studio mode is active (left of the delete icon).
-                            if root.studio-mode && s.active : Text { x: parent.width - 64px; text: "PGM"; color: Theme.emerald-main; font-size: 9px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                            if is-preview && !s.active : Text { x: parent.width - 62px; text: "PRE"; color: #e0a060; font-size: 9px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                            // Delete scene (only when more than one scene exists). Always shown
-                            // (like the source-row trash) so its own TouchArea doesn't fight the
-                            // row's hover state.
-                            if root.scenes.length > 1 : IconBtn {
-                                x: parent.width - 28px; y: (parent.height - 16px) / 2;
-                                cmds: "M4 7h16 M9 7V5h6v2 M6 7l1 13h10l1-13 M10 11v5 M14 11v5"; c: #c0656e;
-                                clicked => { root.delete-scene(i); }
-                            }
-                        }
-                    }
-                    Rectangle { vertical-stretch: 1; }
-                    Divider { height: 1px; }
-                    Rectangle {
-                        height: 50px;
-                        HorizontalLayout {
-                            padding-left: 18px; spacing: 12px; alignment: start;
-                            Ico { y: (parent.height - 16px)/2; commands: "M12 9a3 3 0 100 6 3 3 0 000-6z M19 12a7 7 0 00-.1-1.3l2-1.5-2-3.4-2.3 1a7 7 0 00-2.3-1.3l-.3-2.5H10l-.3 2.5a7 7 0 00-2.3 1.3l-2.3-1-2 3.4 2 1.5A7 7 0 005 12c0 .4 0 .9.1 1.3l-2 1.5 2 3.4 2.3-1a7 7 0 002.3 1.3l.3 2.5h4l.3-2.5a7 7 0 002.3-1.3l2.3 1 2-3.4-2-1.5c0-.4.1-.9.1-1.3z"; }
-                            Text { text: "Settings"; font-size: 13px; color: Theme.text-muted; vertical-alignment: center; }
-                        }
-                        TouchArea { clicked => { root.show_settings = true; } }
-                    }
-                }
-            }
-            Divider { width: 1px; }
+        (i, end)
+    } else {
+        (i, i + 1)
+    }
+}
 
-            // ===================== CENTER PANEL =====================
-            VerticalLayout {
-                horizontal-stretch: 1;
-                // Preview
-                Rectangle {
-                    background: Theme.bg-base; vertical-stretch: 1;
-                    // Studio-mode PREVIEW pane (#5): the queued scene, editable. Sits to
-                    // the left of the program pane; collapses to zero width when studio
-                    // mode is off. The obs_display child window is glued to its geometry.
-                    pp := Rectangle {
-                        visible: root.studio-mode;
-                        x: 20px; y: 20px;
-                        width: root.studio-mode ? (parent.width - 48px) / 2 : 0px;
-                        height: parent.height - 40px;
-                        background: #000; border-width: 1px; border-color: Theme.emerald-main; border-radius: 2px; clip: true;
-                        Text { x: 7px; y: 5px; text: "PREVIEW"; color: Theme.emerald-main; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
-                    }
-                    pv := Rectangle {
-                        x: root.studio-mode ? (28px + (parent.width - 48px) / 2) : 20px;
-                        y: 20px;
-                        width: root.studio-mode ? (parent.width - 48px) / 2 : parent.width - 40px;
-                        height: parent.height - 40px;
-                        background: #000; border-width: 1px; border-color: Theme.border-panel; border-radius: 2px; clip: true;
-                        if root.studio-mode : Text { x: 7px; y: 5px; text: "PROGRAM"; color: Theme.text-muted; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
-                        // canvas -> preview-pixel mapping (image-fit: contain)
-                        property <length> sc: min(self.width / root.canvas-w, self.height / root.canvas-h);
-                        property <length> ox: (self.width - root.canvas-w * self.sc) / 2;
-                        property <length> oy: (self.height - root.canvas-h * self.sc) / 2;
+/// A name for a recreated source/scene. For duplication (`keep_names == false`) a
+/// source always gets a fresh "X copy" name; for undo of a delete (`keep_names ==
+/// true`) the original name is reused when it's free again (it usually is, since the
+/// delete released it), else it falls back to a unique name.
+fn pick_name(app: &App, base: &str, keep_names: bool) -> String {
+    if keep_names && !name_taken(app, base) { base.to_string() } else { unique_name(app, base) }
+}
 
-                        if root.has-frame : Image { source: root.frame; image-fit: contain; width: parent.width; height: parent.height; }
-                        if !root.has-frame && !root.gpu-preview : VerticalLayout {
-                            alignment: center; spacing: 12px;
-                            Ico { c: Theme.text-muted; width: 44px; height: 44px; commands: "M4 8h3l1.5-2h7L17 8h3v11H4z M12 11.5a3 3 0 100 6 3 3 0 000-6z"; }
-                            Text { text: "PREVIEW STANDBY"; color: Theme.text-muted; font-weight: 600; letter-spacing: 1px; horizontal-alignment: center; }
-                            Text { text: "1920×1080 • 60 FPS"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
-                        }
-
-                        // Selection / transform overlay for the active source.
-                        if root.has-frame && root.has-sel : Rectangle {
-                            x: pv.ox + root.sel-x * pv.sc;
-                            y: pv.oy + root.sel-y * pv.sc;
-                            width: root.sel-w * pv.sc;
-                            height: root.sel-h * pv.sc;
-                            border-width: 2px; border-color: Theme.emerald-main; background: transparent;
-                            move-ta := TouchArea {
-                                property <length> lx;
-                                property <length> ly;
-                                mouse-cursor: move;
-                                pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.lx = self.mouse-x; self.ly = self.mouse-y; } }
-                                moved => {
-                                    root.nudge-source((self.mouse-x - self.lx) / pv.sc, (self.mouse-y - self.ly) / pv.sc);
-                                    self.lx = self.mouse-x; self.ly = self.mouse-y;
-                                }
-                            }
-                            Rectangle {
-                                width: 16px; height: 16px; x: parent.width - 16px; y: parent.height - 16px;
-                                background: Theme.emerald-main; border-radius: 2px;
-                                rz-ta := TouchArea {
-                                    property <length> lx;
-                                    property <length> ly;
-                                    mouse-cursor: nwse-resize;
-                                    pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.lx = self.mouse-x; self.ly = self.mouse-y; } }
-                                    moved => {
-                                        root.resize-source((self.mouse-x - self.lx) / pv.sc, (self.mouse-y - self.ly) / pv.sc);
-                                        self.lx = self.mouse-x; self.ly = self.mouse-y;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Divider { height: 1px; }
-                // Studio mode + transition controls (#11).
-                Rectangle {
-                    height: 42px; background: Theme.bg-base;
-                    HorizontalLayout {
-                        padding-left: 15px; padding-right: 15px; spacing: 12px; alignment: start;
-                        // Studio mode toggle.
-                        Rectangle {
-                            width: 110px; height: 28px; y: 7px; border-radius: 3px;
-                            background: root.studio-mode ? Theme.active-item : Theme.bg-card;
-                            border-width: 1px; border-color: root.studio-mode ? Theme.emerald-main : Theme.border-panel;
-                            Text { text: "STUDIO MODE"; font-size: 10px; font-weight: 700; letter-spacing: 1px;
-                                color: root.studio-mode ? Theme.emerald-main : Theme.text-muted; }
-                            TouchArea { clicked => { root.set-studio-mode(!root.studio-mode); } }
-                        }
-                        Text { text: "Transition"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        ComboBox {
-                            width: 96px; y: 7px;
-                            model: root.transitions; current-index <=> root.transition-index;
-                            selected => { root.set-transition(self.current-index); }
-                        }
-                        // Fade duration (ms) — only meaningful for non-cut transitions.
-                        if root.transition-index != 0 : Rectangle {
-                            width: 72px; height: 28px; y: 7px; background: Theme.bg-card; border-radius: 3px;
-                            border-width: 1px; border-color: Theme.border-panel;
-                            durle := TextInput {
-                                width: parent.width - 12px; x: 6px; horizontal-alignment: center;
-                                vertical-alignment: center; color: Theme.text-main; font-size: 12px;
-                                input-type: number; text: root.transition-ms;
-                                // Commit on every edit (not just Enter) so a switch/Take
-                                // right after typing uses the new duration, not the old one.
-                                edited => { root.transition-ms = self.text; root.set-transition-ms(self.text); }
-                                accepted => { root.set-transition-ms(self.text); }
-                            }
-                        }
-                        if root.transition-index != 0 : Text { text: "ms"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; }
-                        // TAKE: commit the previewed scene to program (studio mode only).
-                        if root.studio-mode : Rectangle {
-                            width: 96px; height: 28px; y: 7px; border-radius: 3px; background: Theme.emerald-main;
-                            Text { text: "TAKE"; color: #000; font-weight: 700; font-size: 11px; letter-spacing: 1px; }
-                            TouchArea { clicked => { root.take-transition(); } }
-                        }
-                    }
-                }
-                Divider { height: 1px; }
-                // Sources
-                Rectangle {
-                    height: 230px; background: Theme.bg-panel;
-                    VerticalLayout {
-                        Rectangle {
-                            height: 38px; background: Theme.bg-base;
-                            HorizontalLayout {
-                                padding-left: 15px; padding-right: 10px; spacing: 4px;
-                                Text { text: "SOURCES - " + root.active-scene-name; color: Theme.text-muted; font-size: 11px; font-weight: 700; letter-spacing: 1px; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                                IconBtn { cmds: "M12 5V19 M5 12H19"; clicked => { root.show_add_menu = !root.show_add_menu; } }
-                                IconBtn { cmds: "M5 12H19"; clicked => { root.remove-selected(); } }
-                                IconBtn { cmds: "M5 14l7-7 7 7"; clicked => { root.move-up(); } }
-                                IconBtn { cmds: "M5 10l7 7 7-7"; clicked => { root.move-down(); } }
-                                // properties (sliders icon)
-                                IconBtn { cmds: "M4 7h10 M18 7h2 M4 17h2 M10 17h10 M14 5v4 M6 15v4"; clicked => { root.open-props(); } }
-                            }
-                        }
-                        Divider { height: 1px; }
-                        srcbox := Rectangle {
-                            // Absolute-positioned rows so the dragged row can follow the cursor.
-                            property <length> row-h: 34px;
-                            property <length> pitch: 37px;
-                            property <int> drag-index: -1;
-                            property <length> drag-dy: 0px;
-                            property <length> scroll-y: 0px;
-                            // NOTE: clip lives on `list` (the row container), NOT srcbox, so the
-                            // add-source dropdown below can overflow srcbox and stay fully visible.
-                            list := Rectangle {
-                                clip: true;
-                                x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
-                                // Wheel scrolling: rows are absolute-positioned (so the dragged row can
-                                // follow the cursor), which a ScrollView would fight. Instead we offset
-                                // every row by srcbox.scroll-y. The wrapping TouchArea catches the wheel
-                                // (it bubbles up from the per-row TouchAreas, which don't handle scroll).
-                                scroller := TouchArea {
-                                    scroll-event(e) => {
-                                        srcbox.scroll-y = Math.clamp(srcbox.scroll-y - e.delta-y, 0px,
-                                            Math.max(0px, root.sources.length * srcbox.pitch - list.height));
-                                        return EventResult.accept;
-                                    }
-                                for src[i] in root.sources : Rectangle {
-                                    height: srcbox.row-h;
-                                    width: parent.width;
-                                    x: 0;
-                                    y: i * srcbox.pitch - srcbox.scroll-y + (i == srcbox.drag-index ? srcbox.drag-dy : 0px);
-                                    border-radius: 3px;
-                                    border-width: i == srcbox.drag-index ? 1px : 0px;
-                                    border-color: Theme.emerald-main;
-                                    background: src.selected ? #173a30 : (src.visible ? Theme.bg-row : transparent);
-                                    // Drag/select sits behind; icon buttons (on top) capture their own clicks.
-                                    drag-ta := TouchArea {
-                                        property <length> py;
-                                        mouse-cursor: grab;
-                                        pointer-event(e) => {
-                                            if (e.kind == PointerEventKind.down) { srcbox.drag-index = i; self.py = self.mouse-y; }
-                                            if (e.kind == PointerEventKind.up) {
-                                                if (srcbox.drag-index == i) {
-                                                    root.reorder-source(i, srcbox.drag-dy / srcbox.pitch);
-                                                }
-                                                srcbox.drag-index = -1;
-                                                srcbox.drag-dy = 0px;
-                                            }
-                                        }
-                                        moved => { if (srcbox.drag-index == i) { srcbox.drag-dy = self.mouse-y - self.py; } }
-                                        clicked => { root.select-source(i); }
-                                    }
-                                    HorizontalLayout {
-                                        padding-left: 10px; padding-right: 10px; spacing: 8px;
-                                        IconBtn {
-                                            cmds: "M1.5 12C3 7.5 7 5 12 5s9 2.5 10.5 7c-1.5 4.5-5.5 7-10.5 7S3 16.5 1.5 12z M12 9a3 3 0 100 6 3 3 0 000-6z";
-                                            c: src.visible ? Theme.emerald-main : Theme.text-muted;
-                                            clicked => { root.toggle-source-visible(i); }
-                                        }
-                                        IconBtn {
-                                            cmds: src.locked
-                                                ? "M5 11h14v9H5z M8 11V8a4 4 0 018 0v3"
-                                                : "M5 11h14v9H5z M8 11V8a4 4 0 017.5-2";
-                                            c: src.locked ? Theme.emerald-main : Theme.text-muted;
-                                            clicked => { root.toggle-source-lock(i); }
-                                        }
-                                        Text { text: src.name; color: src.visible ? Theme.text-main : Theme.text-muted; vertical-alignment: center; horizontal-stretch: 1; }
-                                        IconBtn {
-                                            cmds: "M4 7h10 M18 7h2 M4 17h2 M10 17h10 M14 5v4 M6 15v4";
-                                            clicked => { root.select-source(i); root.open-props(); }
-                                        }
-                                        IconBtn {
-                                            cmds: "M4 7h16 M9 7V5h6v2 M6 7l1 13h10l1-13 M10 11v5 M14 11v5";
-                                            c: #c0656e;
-                                            clicked => { root.delete-source(i); }
-                                        }
-                                    }
-                                }
-                                } // end scroller TouchArea
-                            }
-                            // Add-source dropdown. Stays WITHIN the sources panel (scrollable)
-                            // so it never overlaps the live preview above — that means the GPU
-                            // preview no longer has to hide (no "black screen on add"), and all
-                            // nine entries are reachable via the scroll view.
-                            if root.show_add_menu : Rectangle {
-                                x: parent.width - 230px; y: 4px; width: 220px; height: parent.height - 8px;
-                                background: #181818; border-width: 1px; border-color: Theme.border-panel; border-radius: 4px;
-                                ScrollView {
-                                VerticalLayout {
-                                    padding: 6px; spacing: 2px;
-                                    for opt in [
-                                        { id: "video", label: "Virtual Camera", d: "M3 8h11v8H3z M14 10l6-2v8l-6-2", ok: true },
-                                        { id: "browser", label: "Browser Source", d: "M12 3a9 9 0 100 18 9 9 0 000-18z M3 12h18 M12 3c-3 3-3 15 0 18 M12 3c3 3 3 15 0 18", ok: true },
-                                        { id: "game", label: "Game Capture", d: "M7 8h10a4 4 0 014 4v0a4 4 0 01-4 4 3 3 0 01-2-1l-1-1H9l-1 1a3 3 0 01-2 1 4 4 0 01-4-4v0a4 4 0 014-4z M7 11v3 M5.5 12.5h3 M15 11.5v.01 M17 13.5v.01", ok: true },
-                                        { id: "window", label: "Window Capture", d: "M3 5h18v14H3z M3 9h18 M6 7h.01 M9 7h.01", ok: true },
-                                        { id: "display", label: "Display Capture", d: "M3 5h18v12H3z M9 21h6 M12 17v4", ok: true },
-                                        { id: "text", label: "Text", d: "M5 6h14 M12 6v12 M9 18h6", ok: true },
-                                        { id: "media", label: "Media Source", d: "M4 4h16v16H4z M10 9l5 3-5 3z", ok: true },
-                                        { id: "image", label: "Image", d: "M3 5h18v14H3z M7 14l3-3 4 4 4-5", ok: true },
-                                        { id: "color", label: "Color Source", d: "M5 5h14v14H5z", ok: true },
-                                    ] : Rectangle {
-                                        height: 34px; border-radius: 3px;
-                                        background: ta.has-hover ? Theme.bg-row : transparent;
-                                        HorizontalLayout {
-                                            padding-left: 10px; spacing: 12px;
-                                            Ico { y: (parent.height - 16px)/2; commands: opt.d; c: opt.ok ? Theme.emerald-main : Theme.text-muted; }
-                                            Text { text: opt.label; color: opt.ok ? Theme.text-main : Theme.text-muted; vertical-alignment: center; }
-                                        }
-                                        ta := TouchArea { clicked => { root.add-source(opt.id); root.show_add_menu = false; } }
-                                    }
-                                }
-                                }
-                            }
-                        }
-                    }
-                }
-                Divider { height: 1px; }
-                // Status bar
-                Rectangle {
-                    height: 34px; background: Theme.bg-base;
-                    HorizontalLayout {
-                        padding-left: 15px; padding-right: 15px; spacing: 22px;
-                        Text { text: "REC: " + root.stat-rec; color: root.recording ? #e06060 : Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        Text { text: "LIVE: " + root.stat-live; color: root.streaming ? Theme.emerald-main : Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        Text { text: root.stat-fps; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        Text { text: root.stat-dropped; color: root.stat-dropped-warn ? #e06060 : Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; }
-                        Text { text: root.stat-bitrate; color: root.streaming ? Theme.emerald-main : Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    }
-                }
-            }
-            Divider { width: 1px; }
-
-            // ===================== RIGHT PANEL (Audio Mixer) =====================
-            Rectangle {
-                width: 300px; background: Theme.bg-panel;
-                VerticalLayout {
-                    Rectangle {
-                        height: 50px;
-                        HorizontalLayout {
-                            padding-left: 15px; padding-right: 10px; spacing: 6px;
-                            Text { text: "AUDIO MIXER"; font-size: 11px; font-weight: 700; color: Theme.text-muted; letter-spacing: 1px; vertical-alignment: center; }
-                            Rectangle { horizontal-stretch: 1; }
-                            IconBtn { cmds: "M12 5V19 M5 12H19"; c: Theme.emerald-main; clicked => { root.show-add-audio = !root.show-add-audio; } }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    Rectangle {
-                        vertical-stretch: 1; clip: true;
-                        VerticalLayout {
-                            padding: 12px; spacing: 12px; alignment: start;
-                            for a[i] in root.audio-sources : Rectangle {
-                                height: 92px; background: Theme.bg-card; border-width: 1px; border-color: Theme.border-panel; border-radius: 8px;
-                                VerticalLayout {
-                                    padding: 10px; spacing: 8px;
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        Text { text: a.name; color: Theme.text-main; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                        IconBtn {
-                                            cmds: a.muted
-                                                ? "M4 9v6h4l5 4V5L8 9H4z M16 9l5 5 M21 9l-5 5"
-                                                : "M4 9v6h4l5 4V5L8 9H4z M16 9.5a3.5 3.5 0 010 5";
-                                            c: a.muted ? #c0656e : Theme.emerald-main;
-                                            clicked => { root.toggle-audio-mute(i); }
-                                        }
-                                        IconBtn {
-                                            cmds: "M4 7h10 M18 7h2 M4 17h2 M10 17h10 M14 5v4 M6 15v4";
-                                            clicked => { root.open-audio-props(i); }
-                                        }
-                                        IconBtn {
-                                            cmds: "M4 7h16 M9 7V5h6v2 M6 7l1 13h10l1-13 M10 11v5 M14 11v5";
-                                            c: #c0656e;
-                                            clicked => { root.remove-audio(i); }
-                                        }
-                                    }
-                                    HSlider {
-                                        minimum: 0; maximum: 100; value: a.volume;
-                                        fill: Theme.slider-blue;
-                                        changed(v) => { root.set-audio-volume(i, v); }
-                                    }
-                                    Rectangle {
-                                        height: 6px; background: Theme.bg-base; border-radius: 2px; clip: true;
-                                        property <float> lvl: a.muted ? 0.0 : root.audio-levels[i];
-                                        Rectangle {
-                                            width: parent.width * parent.lvl; height: 100%; x: 0;
-                                            background: parent.lvl > 0.85 ? #e06060 : (parent.lvl > 0.6 ? #e0a060 : Theme.emerald-main);
-                                            border-radius: 2px;
-                                            animate width { duration: 70ms; easing: ease-out; }
-                                        }
-                                    }
-                                }
-                            }
-                            if root.show-add-audio : VerticalLayout {
-                                spacing: 4px;
-                                Rectangle {
-                                    height: 34px; border-radius: 3px; background: Theme.bg-row;
-                                    Text { text: "+ Desktop Audio"; color: Theme.text-main; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                    TouchArea { clicked => { root.add-audio("desktop"); root.show-add-audio = false; } }
-                                }
-                                Rectangle {
-                                    height: 34px; border-radius: 3px; background: Theme.bg-row;
-                                    Text { text: "+ Mic / Aux"; color: Theme.text-main; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                    TouchArea { clicked => { root.add-audio("mic"); root.show-add-audio = false; } }
-                                }
-                                Rectangle {
-                                    height: 34px; border-radius: 3px; background: Theme.bg-row;
-                                    Text { text: "+ Application Audio"; color: Theme.text-main; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                    TouchArea { clicked => { root.add-audio("app"); root.show-add-audio = false; } }
-                                }
-                            }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    // Streaming / recording controls (bottom-right, per design).
-                    Rectangle {
-                        background: Theme.bg-base;
-                        VerticalLayout {
-                            padding: 14px; spacing: 10px;
-                            Rectangle {
-                                height: 44px; border-radius: 3px;
-                                background: root.streaming ? #c0392b : Theme.emerald-main;
-                                Text { text: root.streaming ? "STOP STREAMING" : "START STREAMING"; color: root.streaming ? Theme.text-main : #000; font-weight: 700; font-size: 12px; letter-spacing: 1px; }
-                                TouchArea { clicked => { root.toggle-stream(); } }
-                            }
-                            Rectangle {
-                                height: 44px; border-radius: 3px;
-                                background: root.recording ? #c0392b : Theme.bg-row;
-                                border-width: root.recording ? 0px : 1px; border-color: Theme.border-panel;
-                                Text { text: root.recording ? "STOP RECORDING" : "START RECORDING"; color: Theme.text-main; font-weight: 600; font-size: 12px; letter-spacing: 1px; }
-                                TouchArea { clicked => { root.toggle-record(); } }
-                            }
-                            // Replay buffer (#13): toggle the rolling buffer, save a clip.
-                            HorizontalLayout {
-                                spacing: 8px; height: 36px;
-                                Rectangle {
-                                    horizontal-stretch: 1; border-radius: 3px;
-                                    background: root.replay-active ? Theme.active-item : Theme.bg-row;
-                                    border-width: 1px; border-color: root.replay-active ? Theme.emerald-main : Theme.border-panel;
-                                    Text { text: root.replay-active ? "REPLAY ON" : "REPLAY OFF"; font-size: 11px; font-weight: 600; letter-spacing: 1px;
-                                        color: root.replay-active ? Theme.emerald-main : Theme.text-muted; }
-                                    TouchArea { clicked => { root.toggle-replay(); } }
-                                }
-                                Rectangle {
-                                    width: 110px; border-radius: 3px;
-                                    background: root.replay-active ? Theme.emerald-main : Theme.bg-card;
-                                    Text { text: "SAVE CLIP"; font-size: 11px; font-weight: 700; letter-spacing: 1px;
-                                        color: root.replay-active ? #000 : Theme.text-muted; }
-                                    sclip := TouchArea { clicked => { if (root.replay-active) { root.save-replay(); } } }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+/// Recreate a forward-ordered slice of item descriptors into scene `dst`, appending
+/// to its list (#24/#25). Groups are recreated and their children re-parented into
+/// the new group; leaves/nested-scenes mirror the load path. With `keep_names`,
+/// recreated sources reuse their original names where free (undo of a delete);
+/// otherwise they get fresh "X copy" names (duplicate). The caller resyncs z-order.
+fn recreate_into(app: &mut App, dst: usize, descs: &[ItemDesc], keep_names: bool) {
+    use std::collections::HashMap;
+    // old group name → (new private group scene, new group name)
+    let mut gmap: HashMap<String, (framdrop_engine::Scene, String)> = HashMap::new();
+    for d in descs {
+        let scene = app.scenes[dst].scene;
+        if d.is_group {
+            // A group is a private nested scene added to the parent scene as a
+            // scene-source item (full-canvas box → identity transform). Its children
+            // are recreated into the private scene below.
+            let gname = pick_name(app, &d.name, keep_names);
+            let priv_scene = app.engine.create_scene(&gname);
+            let gsrc = priv_scene.as_source();
+            let gitem = app.engine.scene_add(&scene, &gsrc);
+            gitem.set_box(d.bx, d.by, d.bw, d.bh);
+            gitem.set_visible(d.visible);
+            gitem.set_locked(d.locked);
+            app.scenes[dst].items.push(ItemModel {
+                name: gname.clone(), item: gitem, locked: d.locked,
+                bx: d.bx, by: d.by, bw: d.bw, bh: d.bh, linked_audio: None,
+                is_group: true, parent: None, collapsed: d.collapsed,
+                group_scene: Some(priv_scene), _source: gsrc,
+            });
+            gmap.insert(d.name.clone(), (priv_scene, gname));
+            continue;
         }
+        // A child is recreated INTO its group's private scene; everything else into
+        // the parent scene.
+        let (target_scene, new_parent) = match d.parent.as_ref().and_then(|p| gmap.get(p)) {
+            Some((ps, gn)) => (*ps, Some(gn.clone())),
+            None => (scene, None),
+        };
+        let (item, src, linked, name) = if d.type_id == "scene" {
+            let item = app.engine.scene_add(&target_scene, &d.scene_src);
+            (item, d.scene_src, None, d.scene_src.name())
+        } else {
+            let name = pick_name(app, &d.name, keep_names);
+            let src = app.engine.create_source_with_json(&d.type_id, &name, &d.settings);
+            for f in &d.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
+            let item = app.engine.scene_add(&target_scene, &src);
+            let linked = if d.linked { Some(app.add_embedded_audio(src, &name)) } else { None };
+            (item, src, linked, name)
+        };
+        item.set_box(d.bx, d.by, d.bw, d.bh);
+        item.set_crop(d.crop.0, d.crop.1, d.crop.2, d.crop.3);
+        item.set_visible(d.visible);
+        item.set_locked(d.locked);
+        app.scenes[dst].items.push(ItemModel {
+            name, item, locked: d.locked,
+            bx: d.bx, by: d.by, bw: d.bw, bh: d.bh,
+            linked_audio: linked, is_group: false, parent: new_parent, collapsed: false, group_scene: None, _source: src,
+        });
+    }
+}
+
+/// Duplicate the scene item at `idx` (in the scene being edited), selecting the
+/// copy (#25). A group duplicates with all its children; group children themselves
+/// aren't duplicated standalone (#24). Nested scenes get another reference.
+fn duplicate_source(app: &mut App, idx: usize) {
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let a = app.edit_idx();
+    match app.scenes[a].items.get(idx) {
+        Some(it) if it.parent.is_none() => {}
+        _ => return, // out of range, or a group child (not duplicated on its own)
+    }
+    let (start, end) = block_range(&app.scenes[a].items, idx);
+    let descs: Vec<ItemDesc> = app.scenes[a].items[start..end].iter().map(snapshot_item).collect();
+    let first_new = app.scenes[a].items.len();
+    recreate_into(app, a, &descs, false);
+    resync_zorder(app, a);
+    app.selected = first_new;
+}
+
+/// Duplicate the scene at `idx`: a new scene with copies of every item (fresh
+/// sources under unique names), groups preserved, and the same standalone-audio
+/// membership (#25).
+fn duplicate_scene(app: &mut App, idx: usize) {
+    if idx >= app.scenes.len() { return; }
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let base = app.scenes[idx].name.clone();
+    let new_name = unique_name(app, &base);
+    let sc = app.engine.create_scene(&new_name);
+    app.scenes.push(SceneModel { name: new_name, scene: sc, items: Vec::new(), audio: Vec::new() });
+    let dst = app.scenes.len() - 1;
+    let descs: Vec<ItemDesc> = app.scenes[idx].items.iter().map(snapshot_item).collect();
+    recreate_into(app, dst, &descs, false);
+    resync_zorder(app, dst);
+    // Mirror standalone-audio membership so the copy is audible like the original.
+    let audio_srcs: Vec<usize> = app.scenes[idx].audio.iter().map(|m| m.src).collect();
+    for raw in audio_srcs {
+        if let Some(ai) = app.audio.iter().position(|a| a.source.as_raw() == raw) {
+            app.add_audio_member(dst, ai);
         }
+    }
+    // Jump to the new scene so the user sees the copy.
+    app.selected = 0;
+    if app.studio_mode { app.preview_idx = dst; } else { app.go_to_program(dst); }
+    app.sync_preview_showing();
+}
 
-        // ===================== CONFIRM MODAL =====================
-        if root.show-confirm : Rectangle {
-            width: parent.width; height: parent.height; background: #000000cc;
-            TouchArea { clicked => { root.show-confirm = false; } }
-            Rectangle {
-                width: 360px; height: 168px; background: #161616;
-                border-width: 1px; border-color: Theme.border-panel; border-radius: 4px;
-                TouchArea {} // swallow clicks so the backdrop doesn't close it
-                VerticalLayout {
-                    padding: 22px; spacing: 20px;
-                    Text {
-                        text: root.confirm-msg; color: Theme.text-main; font-size: 15px; font-weight: 600;
-                        horizontal-alignment: center; vertical-alignment: center;
-                        vertical-stretch: 1; wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        spacing: 12px; height: 40px;
-                        Rectangle {
-                            border-radius: 3px; background: Theme.bg-row;
-                            border-width: 1px; border-color: Theme.border-panel; horizontal-stretch: 1;
-                            Text { text: "Cancel"; color: Theme.text-main; font-weight: 600; font-size: 12px; }
-                            TouchArea { clicked => { root.show-confirm = false; } }
-                        }
-                        Rectangle {
-                            border-radius: 3px; background: #c0392b; horizontal-stretch: 1;
-                            Text { text: "Stop"; color: Theme.text-main; font-weight: 700; font-size: 12px; letter-spacing: 1px; }
-                            TouchArea { clicked => { root.show-confirm = false; root.confirm-yes(); } }
-                        }
-                    }
-                }
+// --- source groups (#24) ---
+
+/// Detach the scene item at `items[item_idx]` from scene `scene_idx`'s graph and
+/// re-add its source to `target`, preserving transform/crop/visibility/lock.
+/// Returns the new SceneItem; the caller updates the model's `item`/`parent`.
+fn move_source_to_scene(
+    app: &mut App, scene_idx: usize, item_idx: usize, target: framdrop_engine::Scene,
+) -> framdrop_engine::SceneItem {
+    let (src, bx, by, bw, bh, vis, lock, crop) = {
+        let it = &app.scenes[scene_idx].items[item_idx];
+        (it._source, it.bx, it.by, it.bw, it.bh, it.item.is_visible(), it.locked, it.item.crop())
+    };
+    app.scenes[scene_idx].items[item_idx].item.remove();
+    let ni = app.engine.scene_add(&target, &src);
+    ni.set_box(bx, by, bw, bh);
+    ni.set_crop(crop.0, crop.1, crop.2, crop.3);
+    ni.set_visible(vis);
+    ni.set_locked(lock);
+    ni
+}
+
+/// Group the top-level source at `idx` into a new group (#24): create a private
+/// nested scene (full-canvas box → identity transform), move the source into it,
+/// and insert a group header before it. No-op for a group or an already-grouped item.
+fn group_selected(app: &mut App, idx: usize) {
+    let a = app.edit_idx();
+    match app.scenes[a].items.get(idx) {
+        Some(it) if !it.is_group && it.parent.is_none() => {}
+        _ => return,
+    }
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let mut n = 1;
+    while name_taken(app, &format!("Group {n}")) { n += 1; }
+    let gname = format!("Group {n}");
+    let priv_scene = app.engine.create_scene(&gname);
+    let parent_scene = app.scenes[a].scene;
+    let gsrc = priv_scene.as_source();
+    let gitem = app.engine.scene_add(&parent_scene, &gsrc);
+    let (cw, ch) = (app.canvas_w as f32, app.canvas_h as f32);
+    gitem.set_box(0.0, 0.0, cw, ch);
+    // Move the source from the parent scene into the private group scene.
+    let new_child = move_source_to_scene(app, a, idx, priv_scene);
+    {
+        let child = &mut app.scenes[a].items[idx];
+        child.item = new_child;
+        child.parent = Some(gname.clone());
+    }
+    app.scenes[a].items.insert(idx, ItemModel {
+        name: gname, item: gitem, locked: false,
+        bx: 0.0, by: 0.0, bw: cw, bh: ch, linked_audio: None,
+        is_group: true, parent: None, collapsed: false,
+        group_scene: Some(priv_scene), _source: gsrc,
+    });
+    app.selected = idx;
+    resync_zorder(app, a);
+}
+
+/// Dissolve the group header at `idx` (#24): move every child back into the parent
+/// scene (restoring its stored transform) and release the private group scene.
+fn ungroup_group(app: &mut App, idx: usize) {
+    let a = app.edit_idx();
+    let gname = match app.scenes[a].items.get(idx) {
+        Some(it) if it.is_group => it.name.clone(),
+        _ => return,
+    };
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let priv_scene = app.scenes[a].items[idx].group_scene;
+    let parent_scene = app.scenes[a].scene;
+    let mut k = idx + 1;
+    while k < app.scenes[a].items.len()
+        && app.scenes[a].items[k].parent.as_deref() == Some(gname.as_str())
+    {
+        let ni = move_source_to_scene(app, a, k, parent_scene);
+        let it = &mut app.scenes[a].items[k];
+        it.item = ni;
+        it.parent = None;
+        k += 1;
+    }
+    let gitem = app.scenes[a].items[idx].item;
+    gitem.remove();
+    if let Some(ps) = priv_scene { app.engine.release_scene(&ps); }
+    app.scenes[a].items.remove(idx);
+    app.selected = idx.min(app.scenes[a].items.len().saturating_sub(1));
+    resync_zorder(app, a);
+}
+
+/// Move the top-level source at `idx` into the existing group named `group` (#24).
+fn add_to_group(app: &mut App, idx: usize, group: &str) {
+    let a = app.edit_idx();
+    let gpos = match app.scenes[a].items.iter().position(|it| it.is_group && it.name == group) {
+        Some(p) => p,
+        None => return,
+    };
+    match app.scenes[a].items.get(idx) {
+        Some(it) if !it.is_group && it.parent.is_none() => {}
+        _ => return,
+    }
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let priv_scene = match app.scenes[a].items[gpos].group_scene { Some(s) => s, None => return };
+    let ni = move_source_to_scene(app, a, idx, priv_scene);
+    let mut m = app.scenes[a].items.remove(idx);
+    m.item = ni;
+    m.parent = Some(group.to_string());
+    // Insert just after the group's existing children block (indices may have shifted).
+    let gpos = app.scenes[a].items.iter().position(|it| it.is_group && it.name == group).unwrap();
+    let (_, end) = block_range(&app.scenes[a].items, gpos);
+    app.scenes[a].items.insert(end, m);
+    app.selected = end;
+    resync_zorder(app, a);
+}
+
+/// Move the grouped child at `idx` back out to the parent scene as a top-level
+/// source (#24), placing it just below its former group's block.
+fn remove_from_group(app: &mut App, idx: usize) {
+    let a = app.edit_idx();
+    let gname = match app.scenes[a].items.get(idx) {
+        Some(it) if it.parent.is_some() && !it.is_group => it.parent.clone().unwrap(),
+        _ => return,
+    };
+    app.undo.clear(); // not individually invertible yet — reset the undo history
+    let parent_scene = app.scenes[a].scene;
+    let ni = move_source_to_scene(app, a, idx, parent_scene);
+    let mut m = app.scenes[a].items.remove(idx);
+    m.item = ni;
+    m.parent = None;
+    let pos = match app.scenes[a].items.iter().position(|it| it.is_group && it.name == gname) {
+        Some(gpos) => block_range(&app.scenes[a].items, gpos).1,
+        None => app.scenes[a].items.len(),
+    };
+    app.scenes[a].items.insert(pos, m);
+    app.selected = pos;
+    resync_zorder(app, a);
+}
+
+/// Toggle a group header's collapse state (UI-only; hides its children rows, #24).
+fn toggle_group_collapse(app: &mut App, idx: usize) {
+    let a = app.edit_idx();
+    if let Some(it) = app.scenes[a].items.get_mut(idx) {
+        if it.is_group { it.collapsed = !it.collapsed; }
+    }
+}
+
+/// Delete the scene item at `idx` in scene `a`, group-aware (#24): a group deletes
+/// all its children (releasing their sources) and its private scene; a nested-scene
+/// reference only detaches; a normal source is fully released. Co-deletes any linked
+/// audio. Does not touch `selected` — the caller fixes it.
+fn delete_item(app: &mut App, a: usize, idx: usize) {
+    if idx >= app.scenes[a].items.len() { return; }
+    if app.scenes[a].items[idx].is_group {
+        let gname = app.scenes[a].items[idx].name.clone();
+        let priv_scene = app.scenes[a].items[idx].group_scene;
+        // Children follow the group header; removing index idx+1 repeatedly drains them.
+        while idx + 1 < app.scenes[a].items.len()
+            && app.scenes[a].items[idx + 1].parent.as_deref() == Some(gname.as_str())
+        {
+            let child = app.scenes[a].items.remove(idx + 1);
+            child.item.remove();
+            if child._source.type_id() != "scene" {
+                app.engine.release_source(&child._source);
             }
+            if let Some(audio) = child.linked_audio.clone() { app.remove_audio_named(&audio); }
         }
+        let g = app.scenes[a].items.remove(idx);
+        g.item.remove();
+        if let Some(ps) = priv_scene { app.engine.release_scene(&ps); }
+        return;
+    }
+    let it = app.scenes[a].items.remove(idx);
+    it.item.remove();
+    // A nested scene's source is owned by the scene it references — only detach it.
+    if it._source.type_id() != "scene" {
+        app.engine.release_source(&it._source);
+    }
+    if let Some(audio) = it.linked_audio.clone() { app.remove_audio_named(&audio); }
+}
 
-        // ===================== TOAST / BANNER =====================
-        // Transient notice (start/stop errors, reconnect). Click ✕ to dismiss;
-        // also auto-dismissed by the stats timer after a few seconds.
-        if root.toast-msg != "" : Rectangle {
-            y: 56px;
-            x: (parent.width - self.width) / 2;
-            width: min(parent.width - 40px, 520px);
-            height: t-txt.preferred-height + 20px;
-            background: root.toast-error ? #3a1512 : #161616;
-            border-radius: 5px;
-            border-width: 1px;
-            border-color: root.toast-error ? #c0392b : Theme.border-panel;
-            t-txt := Text {
-                x: 16px; y: 10px; width: parent.width - 50px;
-                text: root.toast-msg;
-                color: root.toast-error ? #ef9a92 : Theme.text-main;
-                font-size: 12px; font-weight: 600; wrap: word-wrap;
-            }
-            Rectangle {
-                x: parent.width - 26px; y: 7px; width: 18px; height: 18px;
-                Text { text: "✕"; color: Theme.text-muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                TouchArea { clicked => { root.toast-msg = ""; } }
-            }
-        }
+// ---------------------------------------------------------------------------
+// Undo (Ctrl+Z). A LIFO stack of reversible edits. Each op records the *prior*
+// state and is applied newest-first, so the indices it stores stay valid: every
+// structural edit either pushes an op here or clears the stack (see the
+// `app.undo.clear()` calls in the duplicate/group/collection/reconfigure paths).
+// ---------------------------------------------------------------------------
 
-        // ===================== SOURCE PROPERTIES MODAL =====================
-        if root.show-props : Rectangle {
-            width: parent.width; height: parent.height; background: #000000cc;
-            TouchArea {}
-            Rectangle {
-                width: 560px; height: 360px; background: #121212; border-width: 1px; border-color: Theme.border-panel; border-radius: 4px;
-                VerticalLayout {
-                    Rectangle {
-                        height: 50px; background: Theme.bg-base;
-                        Text { x: 20px; text: "SOURCE PROPERTIES"; font-size: 12px; font-weight: 700; color: Theme.text-main; letter-spacing: 1px; vertical-alignment: center; }
-                        Rectangle {
-                            width: 30px; height: 30px; x: parent.width - 42px; y: 10px; border-radius: 3px;
-                            Ico { commands: "M6 6l12 12 M18 6l-12 12"; }
-                            TouchArea { clicked => { root.show-props = false; } }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    Rectangle {
-                        VerticalLayout {
-                            padding: 24px; spacing: 14px; alignment: start;
-                            Text { text: root.prop-type; color: Theme.emerald-main; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+/// One reversible edit. Sources/scenes are identified by index (valid under LIFO)
+/// except where a raw source pointer is more robust against same-session churn.
+pub(crate) enum UndoOp {
+    /// Restore a scene item's transform box + crop (move / resize / nudge / align /
+    /// fit / crop). One op covers a whole drag (recorded at pointer-down).
+    Transform { scene: usize, item: usize, bx: f32, by: f32, bw: f32, bh: f32, crop: (i32, i32, i32, i32) },
+    /// Restore a scene item's lock flag.
+    Lock { scene: usize, item: usize, locked: bool },
+    /// Restore a scene item's visibility flag.
+    Visible { scene: usize, item: usize, visible: bool },
+    /// Restore a scene's flat item ordering (by source identity).
+    Order { scene: usize, order: Vec<usize> },
+    /// Restore a scene's name.
+    SceneName { scene: usize, name: String },
+    /// Undo "add source": delete the source with this raw pointer from `scene`.
+    AddSource { scene: usize, src: usize },
+    /// Undo "delete source": recreate the captured block at index `at` in `scene`.
+    DeleteSource { scene: usize, at: usize, descs: Vec<ItemDesc> },
+    /// Undo "add scene": remove the (just-added) scene at `idx`.
+    AddScene { idx: usize },
+    /// Undo "delete scene": recreate the scene + its standalone-audio membership.
+    DeleteScene { at: usize, name: String, descs: Vec<ItemDesc>, audio: Vec<String>, was_active: bool },
+}
 
-                            if root.prop-type == "browser_source" : VerticalLayout {
-                                spacing: 10px;
-                                Text { text: "URL"; color: Theme.text-muted; font-size: 12px; }
-                                LineEdit { text <=> root.prop-url; }
-                                Rectangle {
-                                    width: 90px; height: 32px; background: Theme.emerald-main; border-radius: 3px;
-                                    Text { text: "Apply"; color: #000; font-weight: 700; }
-                                    TouchArea { clicked => { root.apply-props(); } }
-                                }
-                            }
-                            if root.prop-type == "text_gdiplus" : VerticalLayout {
-                                spacing: 10px;
-                                Text { text: "Text"; color: Theme.text-muted; font-size: 12px; }
-                                LineEdit { text <=> root.prop-text; }
-                                Rectangle {
-                                    width: 90px; height: 32px; background: Theme.emerald-main; border-radius: 3px;
-                                    Text { text: "Apply"; color: #000; font-weight: 700; }
-                                    TouchArea { clicked => { root.apply-props(); } }
-                                }
-                            }
-                            if (root.prop-type == "dshow_input" || root.prop-type == "monitor_capture" || root.prop-type == "window_capture" || root.prop-type == "wasapi_output_capture" || root.prop-type == "wasapi_input_capture" || root.prop-type == "wasapi_process_output_capture" || root.prop-type == "game_capture") : VerticalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: root.prop-type == "dshow_input" ? "Camera device"
-                                        : (root.prop-type == "monitor_capture" ? "Monitor"
-                                        : (root.prop-type == "window_capture" ? "Window"
-                                        : (root.prop-type == "wasapi_process_output_capture" ? "Application / window"
-                                        : (root.prop-type == "game_capture" ? "Game / window" : "Audio device"))));
-                                    color: Theme.text-muted; font-size: 12px;
-                                }
-                                ComboBox {
-                                    model: root.prop-options;
-                                    current-index <=> root.prop-index;
-                                    selected => { root.pick-prop-option(self.current-index); }
-                                }
-                                if (root.prop-type == "wasapi_output_capture" || root.prop-type == "wasapi_input_capture" || root.prop-type == "wasapi_process_output_capture") : VerticalLayout {
-                                    spacing: 8px;
-                                    Rectangle { height: 4px; }
-                                    HorizontalLayout {
-                                        spacing: 10px; alignment: start;
-                                        Rectangle {
-                                            width: 160px; height: 36px; border-radius: 3px;
-                                            background: mf.has-hover ? Theme.bg-row : Theme.bg-card;
-                                            border-width: 1px; border-color: Theme.border-panel;
-                                            HorizontalLayout {
-                                                alignment: center; spacing: 8px;
-                                                Ico { y: (parent.height - 16px)/2; commands: "M3 5h18 M6 12h12 M10 19h4"; c: Theme.emerald-main; }
-                                                Text { text: "Manage Filters"; color: Theme.text-main; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                                            }
-                                            mf := TouchArea { clicked => { root.filter-sel = -1; root.show-add-filter = false; root.show-filter-props = true; } }
-                                        }
-                                        if root.prop-filters.length > 0 : Rectangle {
-                                            width: 10px; height: 10px; border-radius: 5px; background: Theme.emerald-main; y: 13px;
-                                        }
-                                    }
-                                    Rectangle { height: 4px; }
-                                    // Audio monitoring (#9).
-                                    Text { text: "Audio Monitoring"; color: Theme.text-muted; font-size: 12px; }
-                                    ComboBox {
-                                        width: 220px;
-                                        model: ["Monitor Off", "Monitor Only", "Monitor + Output"];
-                                        current-index <=> root.prop-monitor;
-                                        selected => { root.set-monitoring(self.current-index); }
-                                    }
-                                    Rectangle { height: 4px; }
-                                    // Sync offset (#10).
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        Text { text: "Sync Offset"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
-                                        Text { text: root.prop-sync + " ms"; color: Theme.emerald-main; font-size: 12px; font-weight: 700; vertical-alignment: center; }
-                                    }
-                                    HSlider {
-                                        minimum: -950; maximum: 950; value: root.prop-sync;
-                                        fill: Theme.emerald-main;
-                                        changed(v) => { root.set-sync-offset(v); }
-                                    }
-                                    Rectangle { height: 4px; }
-                                    // Push-to-talk (#10): hold Right Ctrl to unmute.
-                                    CheckBox {
-                                        text: "Push-to-talk (hold Right Ctrl)";
-                                        checked <=> root.prop-ptt;
-                                        toggled => { root.set-ptt(self.checked); }
-                                    }
-                                }
-                            }
-                            if root.prop-type == "image_source" : VerticalLayout {
-                                spacing: 10px;
-                                Text { text: "File"; color: Theme.text-muted; font-size: 12px; }
-                                Text { text: root.prop-file; color: Theme.text-main; font-size: 11px; wrap: word-wrap; }
-                                Rectangle {
-                                    width: 110px; height: 32px; background: Theme.bg-row; border-radius: 3px;
-                                    Text { text: "Browse..."; color: Theme.text-main; }
-                                    TouchArea { clicked => { root.pick-image(); } }
-                                }
-                            }
-                            if root.prop-type == "ffmpeg_source" : VerticalLayout {
-                                spacing: 10px;
-                                Text { text: "File"; color: Theme.text-muted; font-size: 12px; }
-                                Text { text: root.prop-file; color: Theme.text-main; font-size: 11px; wrap: word-wrap; }
-                                Rectangle {
-                                    width: 110px; height: 32px; background: Theme.bg-row; border-radius: 3px;
-                                    Text { text: "Browse..."; color: Theme.text-main; }
-                                    TouchArea { clicked => { root.pick-media(); } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px; alignment: start;
-                                    CheckBox { text: "Loop playback"; checked <=> root.prop-loop; toggled => { root.set-media-loop(self.checked); } }
-                                }
-                            }
-                            if (root.prop-type != "browser_source" && root.prop-type != "text_gdiplus" && root.prop-type != "dshow_input" && root.prop-type != "monitor_capture" && root.prop-type != "window_capture" && root.prop-type != "wasapi_output_capture" && root.prop-type != "wasapi_input_capture" && root.prop-type != "wasapi_process_output_capture" && root.prop-type != "game_capture" && root.prop-type != "image_source" && root.prop-type != "ffmpeg_source") : Text {
-                                text: "No editable properties for this source.";
-                                color: Theme.text-muted; font-size: 12px;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// Push an op onto the undo stack, capping its depth.
+fn push_undo(app: &mut App, op: UndoOp) {
+    const MAX: usize = 100;
+    app.undo.push(op);
+    let n = app.undo.len();
+    if n > MAX { app.undo.drain(0..n - MAX); }
+}
 
-        // ===================== FILTERS (two-pane: list + properties) =====================
-        if root.show-filter-props : Rectangle {
-            width: parent.width; height: parent.height; background: #000000cc;
-            TouchArea { clicked => { root.show-filter-props = false; root.show-add-filter = false; } }
-            Rectangle {
-                width: 780px; height: 540px; background: Theme.bg-panel; border-width: 1px; border-color: Theme.border-panel; border-radius: 6px;
-                TouchArea {} // swallow clicks so the backdrop doesn't close it
-                VerticalLayout {
-                    // ---- header ----
-                    Rectangle {
-                        height: 50px; background: Theme.bg-base; border-top-left-radius: 6px; border-top-right-radius: 6px;
-                        HorizontalLayout {
-                            padding-left: 20px; padding-right: 10px; spacing: 10px;
-                            Ico { y: (parent.height - 16px)/2; commands: "M3 5h18l-7 8v6l-4 2v-8z"; c: Theme.text-muted; }
-                            Text { text: "FILTERS"; font-size: 12px; font-weight: 700; color: Theme.text-main; letter-spacing: 1px; vertical-alignment: center; horizontal-stretch: 1; }
-                            Rectangle {
-                                width: 28px; height: 28px; y: 11px; border-radius: 4px;
-                                hovx := TouchArea { clicked => { root.show-filter-props = false; root.show-add-filter = false; } }
-                                background: hovx.has-hover ? #2a2a2a : transparent;
-                                Ico { commands: "M6 6l12 12 M18 6l-12 12"; }
-                            }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    // ---- body: list (left) + properties (right) ----
-                    HorizontalLayout {
-                        vertical-stretch: 1;
-                        // LEFT: applied-filters list
-                        Rectangle {
-                            width: 250px; background: #0c0c0c;
-                            VerticalLayout {
-                                Rectangle {
-                                    height: 38px;
-                                    HorizontalLayout {
-                                        padding-left: 14px; padding-right: 8px; spacing: 4px;
-                                        Text { text: "EFFECT FILTERS"; font-size: 10px; font-weight: 700; color: Theme.text-muted; letter-spacing: 1px; vertical-alignment: center; horizontal-stretch: 1; }
-                                        IconBtn { cmds: "M12 5V19 M5 12H19"; c: Theme.emerald-main; clicked => { root.show-add-filter = !root.show-add-filter; } }
-                                        IconBtn { cmds: "M5 12H19"; clicked => { if (root.filter-sel >= 0) { root.remove-filter(root.filter-sel); root.filter-sel = -1; } } }
-                                    }
-                                }
-                                Divider { height: 1px; }
-                                // add-filter menu
-                                if root.show-add-filter : VerticalLayout {
-                                    padding: 8px; spacing: 4px;
-                                    for opt in [
-                                        { id: "noise_suppress_filter", label: "Noise Suppression" },
-                                        { id: "gain_filter", label: "Gain" },
-                                        { id: "noise_gate_filter", label: "Noise Gate" },
-                                        { id: "compressor_filter", label: "Compressor" },
-                                        { id: "limiter_filter", label: "Limiter" },
-                                    ] : Rectangle {
-                                        height: 30px; border-radius: 3px;
-                                        background: adta.has-hover ? Theme.bg-row : transparent;
-                                        Text { x: 10px; text: "+ " + opt.label; color: Theme.text-main; font-size: 12px; vertical-alignment: center; }
-                                        adta := TouchArea { clicked => {
-                                            root.add-filter(opt.id);
-                                            root.show-add-filter = false;
-                                            root.filter-sel = root.prop-filters.length - 1;
-                                            root.open-filter-props(root.filter-sel);
-                                        } }
-                                    }
-                                    if root.nvafx-available : Rectangle {
-                                        height: 30px; border-radius: 3px; background: nvta.has-hover ? #14361f : transparent; border-width: 1px; border-color: Theme.emerald-main;
-                                        Text { x: 10px; text: "+ NVIDIA Noise Removal"; color: Theme.emerald-main; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                                        nvta := TouchArea { clicked => {
-                                            root.add-filter("nvidia_audiofx_filter");
-                                            root.show-add-filter = false;
-                                            root.filter-sel = root.prop-filters.length - 1;
-                                            root.open-filter-props(root.filter-sel);
-                                        } }
-                                    }
-                                    Divider { height: 1px; }
-                                }
-                                ScrollView {
-                                    VerticalLayout {
-                                        padding: 8px; spacing: 3px; alignment: start;
-                                        for f[i] in root.prop-filters : Rectangle {
-                                            height: 36px; border-radius: 3px;
-                                            background: i == root.filter-sel ? Theme.active-item : (frowta.has-hover ? Theme.bg-row : transparent);
-                                            Rectangle { width: 3px; height: parent.height; x: 0; background: i == root.filter-sel ? Theme.emerald-main : transparent; }
-                                            HorizontalLayout {
-                                                padding-left: 12px; padding-right: 10px; spacing: 8px;
-                                                Ico { y: (parent.height - 14px)/2; width: 14px; height: 14px; commands: "M3 5h18l-7 8v6l-4 2v-8z"; c: i == root.filter-sel ? Theme.emerald-main : Theme.text-muted; }
-                                                Text { text: f; color: i == root.filter-sel ? Theme.emerald-main : Theme.text-main; font-size: 12px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                            }
-                                            frowta := TouchArea { clicked => { root.filter-sel = i; root.open-filter-props(i); } }
-                                        }
-                                        if root.prop-filters.length == 0 : Text {
-                                            x: 12px; text: "No filters yet.\nClick + to add one.";
-                                            color: Theme.text-muted; font-size: 11px; wrap: word-wrap;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Divider { width: 1px; }
-                        // RIGHT: selected filter's properties
-                        Rectangle {
-                            horizontal-stretch: 1; background: Theme.bg-panel;
-                            if root.filter-sel < 0 : VerticalLayout {
-                                alignment: center; spacing: 10px;
-                                Ico { width: 36px; height: 36px; commands: "M3 5h18l-7 8v6l-4 2v-8z"; c: Theme.border-panel; }
-                                Text { text: "Select a filter to edit its settings"; color: Theme.text-muted; font-size: 12px; horizontal-alignment: center; }
-                            }
-                            if root.filter-sel >= 0 : ScrollView {
-                                VerticalLayout {
-                                    padding: 20px; spacing: 12px; alignment: start;
-                                    Text { text: root.filter-prop-title; color: Theme.emerald-main; font-size: 12px; font-weight: 700; letter-spacing: 1px; }
-                                    for p[i] in root.filter-props : Rectangle {
-                                        background: Theme.bg-card; border-radius: 6px; border-width: 1px; border-color: Theme.border-panel;
-                                        VerticalLayout {
-                                            padding: 14px; spacing: 10px;
-                                            if p.kind != 2 : HorizontalLayout {
-                                                Text { text: p.label; color: Theme.text-main; font-size: 12px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
-                                                if (p.kind == 0 || p.kind == 1) : Rectangle {
-                                                    width: vt.preferred-width + 18px; height: 24px; background: Theme.bg-base; border-radius: 4px;
-                                                    vt := Text { text: p.value-text; color: Theme.emerald-main; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-alignment: center; }
-                                                }
-                                            }
-                                            if (p.kind == 0 || p.kind == 1) : HSlider {
-                                                minimum: p.min; maximum: p.max; value: p.value;
-                                                fill: Theme.emerald-main;
-                                                changed(v) => { root.set-prop(p.key, v); }
-                                            }
-                                            if p.kind == 2 : CheckBox {
-                                                text: p.label; checked: p.value > 0.5;
-                                                toggled => { root.set-prop(p.key, self.checked ? 1.0 : 0.0); }
-                                            }
-                                            if p.kind == 3 : ComboBox {
-                                                model: p.options; current-index: p.value;
-                                                selected => { root.set-prop(p.key, self.current-index); }
-                                            }
-                                        }
-                                    }
-                                    if root.filter-props.length == 0 : Text {
-                                        text: "This filter has no adjustable settings.";
-                                        color: Theme.text-muted; font-size: 12px;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    // ---- footer ----
-                    Rectangle {
-                        height: 54px; background: Theme.bg-base; border-bottom-left-radius: 6px; border-bottom-right-radius: 6px;
-                        Rectangle {
-                            width: 90px; height: 34px; x: parent.width - 106px; y: 10px;
-                            background: Theme.emerald-main; border-radius: 3px;
-                            Text { text: "Close"; color: #000; font-weight: 700; }
-                            TouchArea { clicked => { root.show-filter-props = false; root.show-add-filter = false; } }
-                        }
-                    }
-                }
-            }
-        }
+/// Snapshot the flat item ordering of scene `i` by source identity (for [`UndoOp::Order`]).
+fn scene_order(app: &App, i: usize) -> Vec<usize> {
+    app.scenes[i].items.iter().map(|it| it._source.as_raw()).collect()
+}
 
-        // ===================== SETTINGS MODAL (tabbed) =====================
-        if root.show_settings : Rectangle {
-            width: parent.width; height: parent.height; background: #000000cc;
-            TouchArea { clicked => { root.show_settings = false; } }
-            Rectangle {
-                width: 800px; height: 600px; background: Theme.bg-panel; border-width: 1px; border-color: Theme.border-panel; border-radius: 6px;
-                TouchArea {} // swallow backdrop clicks
-                VerticalLayout {
-                    // ---- header ----
-                    Rectangle {
-                        height: 50px; background: Theme.bg-base; border-top-left-radius: 6px; border-top-right-radius: 6px;
-                        HorizontalLayout {
-                            padding-left: 20px; padding-right: 10px; spacing: 10px;
-                            Ico { y: (parent.height - 16px)/2; commands: "M12 9a3 3 0 100 6 3 3 0 000-6z M19 12a7 7 0 00-.1-1.3l2-1.5-2-3.4-2.3 1a7 7 0 00-2.3-1.3l-.3-2.5H10l-.3 2.5a7 7 0 00-2.3 1.3l-2.3-1-2 3.4 2 1.5A7 7 0 005 12c0 .4 0 .9.1 1.3l-2 1.5 2 3.4 2.3-1a7 7 0 002.3 1.3l.3 2.5h4l.3-2.5a7 7 0 002.3-1.3l2.3 1 2-3.4-2-1.5c0-.4.1-.9.1-1.3z"; c: Theme.text-muted; }
-                            Text { text: "SETTINGS"; font-size: 12px; font-weight: 700; color: Theme.text-main; letter-spacing: 1px; vertical-alignment: center; horizontal-stretch: 1; }
-                            Rectangle {
-                                width: 28px; height: 28px; y: 11px; border-radius: 4px;
-                                hovs := TouchArea { clicked => { root.show_settings = false; } }
-                                background: hovs.has-hover ? #2a2a2a : transparent;
-                                Ico { commands: "M6 6l12 12 M18 6l-12 12"; }
-                            }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    // ---- body: tab rail + content ----
-                    HorizontalLayout {
-                        vertical-stretch: 1;
-                        Rectangle {
-                            width: 170px; background: #0c0c0c;
-                            VerticalLayout {
-                                padding-top: 8px; alignment: start;
-                                for tab in [
-                                    { id: "general", label: "General" },
-                                    { id: "stream", label: "Stream" },
-                                    { id: "output", label: "Output" },
-                                    { id: "video", label: "Video" },
-                                    { id: "audio", label: "Audio" },
-                                    { id: "hotkeys", label: "Hotkeys" },
-                                ] : Rectangle {
-                                    height: 42px;
-                                    background: root.active-settings-tab == tab.id ? Theme.bg-card : (tta.has-hover ? #151515 : transparent);
-                                    Rectangle { width: 3px; height: parent.height; x: 0; background: root.active-settings-tab == tab.id ? Theme.emerald-main : transparent; }
-                                    Text { x: 22px; text: tab.label; color: root.active-settings-tab == tab.id ? Theme.text-main : Theme.text-muted; font-size: 13px; vertical-alignment: center; }
-                                    tta := TouchArea { clicked => { root.active-settings-tab = tab.id; } }
-                                }
-                            }
-                        }
-                        Divider { width: 1px; }
-                        Rectangle {
-                            horizontal-stretch: 1; background: Theme.bg-panel;
-                            ScrollView {
-                                VerticalLayout {
-                                    padding: 24px; spacing: 14px; alignment: start;
-                                    // ----- GENERAL -----
-                                    if root.active-settings-tab == "general" : VerticalLayout {
-                                        spacing: 14px;
-                                        SettingHead { label: "GENERAL"; }
-                                        SettingField {
-                                            label: "On Go Live";
-                                            CheckBox { text: "Start recording automatically"; checked <=> root.auto-record-with-stream; }
-                                        }
-                                        SettingField {
-                                            label: "Safety";
-                                            CheckBox { text: "Confirm before stopping stream / recording"; checked <=> root.confirm-before-stop; }
-                                        }
-                                        Rectangle { height: 2px; }
-                                        Text { text: "FramDrop · libobs engine. Settings are saved to your user config folder and restored on the next launch."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                    }
-                                    // ----- STREAM -----
-                                    if root.active-settings-tab == "stream" : VerticalLayout {
-                                        spacing: 14px;
-                                        SettingHead { label: "STREAM"; }
-                                        SettingField {
-                                            label: "Service";
-                                            ComboBox { horizontal-stretch: 1; model: root.stream-services; current-index <=> root.stream-service-index; }
-                                        }
-                                        SettingField {
-                                            label: "Server URL";
-                                            LineEdit { horizontal-stretch: 1; text <=> root.rtmp-server; }
-                                        }
-                                        SettingField {
-                                            label: "Stream Key";
-                                            LineEdit { horizontal-stretch: 1; text <=> root.stream-key; input-type: password; }
-                                        }
-                                        Rectangle { height: 2px; }
-                                        Text { text: "Get the key from YouTube Studio → Go Live → Stream settings."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                    }
-                                    // ----- OUTPUT -----
-                                    if root.active-settings-tab == "output" : VerticalLayout {
-                                        spacing: 14px;
-                                        SettingHead { label: "ENCODER"; }
-                                        SettingField {
-                                            label: "Video Encoder";
-                                            ComboBox { horizontal-stretch: 1; model: root.encoders; current-index <=> root.encoder-index; }
-                                        }
-                                        SettingField {
-                                            label: "Rate Control";
-                                            ComboBox { horizontal-stretch: 1; model: root.rate-controls; current-index <=> root.rate-control-index; }
-                                        }
-                                        SettingField {
-                                            label: "Video Bitrate";
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1; spacing: 8px;
-                                                LineEdit { horizontal-stretch: 1; text <=> root.video-bitrate; input-type: number; enabled: root.rate-control-index != 2; }
-                                                Text { text: "Kbps"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
-                                            }
-                                        }
-                                        SettingField {
-                                            label: "CQ Level";
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1; spacing: 8px;
-                                                LineEdit { horizontal-stretch: 1; text <=> root.cq-level; input-type: number; enabled: root.rate-control-index == 2; }
-                                                Text { text: "(used for CQP — lower = higher quality)"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                                            }
-                                        }
-                                        SettingField {
-                                            label: "Quality Preset";
-                                            ComboBox { horizontal-stretch: 1; model: root.presets; current-index <=> root.preset-index; }
-                                        }
-                                        SettingField {
-                                            label: "Keyframe Interval";
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1; spacing: 8px;
-                                                LineEdit { horizontal-stretch: 1; text <=> root.keyint-sec; input-type: number; }
-                                                Text { text: "seconds (0 = auto)"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                                            }
-                                        }
-                                        SettingField {
-                                            label: "Audio Bitrate";
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1; spacing: 8px;
-                                                ComboBox { horizontal-stretch: 1; model: root.audio-bitrates; current-index <=> root.audio-bitrate-index; }
-                                                Text { text: "Kbps (AAC)"; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
-                                            }
-                                        }
-                                        SettingHead { label: "RECORDING"; }
-                                        SettingField {
-                                            label: "Folder";
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1; spacing: 8px;
-                                                Rectangle {
-                                                    horizontal-stretch: 1; height: 32px; background: #0c0c0c; border-width: 1px; border-color: Theme.border-panel; border-radius: 3px; clip: true;
-                                                    Text { x: 10px; width: parent.width - 20px; text: root.rec-folder; color: Theme.text-main; font-size: 11px; vertical-alignment: center; overflow: elide; }
-                                                }
-                                                Rectangle {
-                                                    width: 84px; height: 32px; background: brs.has-hover ? Theme.bg-row : Theme.bg-card; border-radius: 3px; border-width: 1px; border-color: Theme.border-panel;
-                                                    Text { text: "Browse"; color: Theme.text-main; font-size: 11px; }
-                                                    brs := TouchArea { clicked => { root.pick-rec-folder(); } }
-                                                }
-                                            }
-                                        }
-                                        SettingField {
-                                            label: "Format";
-                                            ComboBox { horizontal-stretch: 1; model: root.rec-formats; current-index <=> root.rec-format-index; }
-                                        }
-                                    }
-                                    // ----- VIDEO -----
-                                    if root.active-settings-tab == "video" : VerticalLayout {
-                                        spacing: 14px;
-                                        SettingHead { label: "VIDEO"; }
-                                        SettingField {
-                                            label: "Base (Canvas) Resolution";
-                                            ComboBox { horizontal-stretch: 1; model: root.resolutions; current-index <=> root.base-res-index; }
-                                        }
-                                        SettingField {
-                                            label: "Output (Scaled) Resolution";
-                                            ComboBox { horizontal-stretch: 1; model: root.resolutions; current-index <=> root.out-res-index; }
-                                        }
-                                        SettingField {
-                                            label: "Downscale Filter";
-                                            ComboBox { horizontal-stretch: 1; model: root.downscales; current-index <=> root.downscale-index; }
-                                        }
-                                        SettingField {
-                                            label: "FPS";
-                                            ComboBox { horizontal-stretch: 1; model: root.fps-options; current-index <=> root.fps-index; }
-                                        }
-                                        Rectangle { height: 2px; }
-                                        Text { text: "Video changes apply only while you are not streaming or recording."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                    }
-                                    // ----- AUDIO -----
-                                    if root.active-settings-tab == "audio" : VerticalLayout {
-                                        spacing: 14px;
-                                        SettingHead { label: "AUDIO"; }
-                                        SettingField {
-                                            label: "Sample Rate";
-                                            ComboBox { horizontal-stretch: 1; model: root.sample-rates; current-index <=> root.sample-rate-index; }
-                                        }
-                                        SettingField {
-                                            label: "Channels";
-                                            ComboBox { horizontal-stretch: 1; model: root.channel-options; current-index <=> root.channels-index; }
-                                        }
-                                        Rectangle { height: 2px; }
-                                        Text { text: "Audio changes apply only while idle. Add/remove devices and set per-device volume, mute and filters in the mixer panel on the right."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                    }
-                                    // ----- HOTKEYS -----
-                                    if root.active-settings-tab == "hotkeys" : VerticalLayout {
-                                        spacing: 10px;
-                                        SettingHead { label: "GLOBAL HOTKEYS"; }
-                                        CheckBox {
-                                            text: "Enable global hotkeys";
-                                            checked <=> root.hotkeys-enabled;
-                                            toggled => { root.set-hotkeys-enabled(self.checked); }
-                                        }
-                                        Text { text: "These work system-wide, even when FramDrop is in the background. Click \"Set\" then press the keys you want."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                        for hk in [
-                                            { k: root.hk-stream, a: "Start / stop streaming", id: 1 },
-                                            { k: root.hk-record, a: "Start / stop recording", id: 2 },
-                                            { k: root.hk-mute,   a: "Mute / unmute microphone", id: 3 },
-                                            { k: root.hk-replay, a: "Save replay clip", id: 4 },
-                                            { k: root.hk-ptt,    a: "Push-to-talk (hold)", id: 5 },
-                                        ] : hkrow := Rectangle {
-                                            property <bool> listening: root.hk-listening == hk.id;
-                                            height: 38px; background: Theme.bg-card; border-radius: 6px;
-                                            border-width: 1px; border-color: hkrow.listening ? Theme.emerald-main : Theme.border-panel;
-                                            HorizontalLayout {
-                                                padding-left: 12px; padding-right: 8px; spacing: 10px;
-                                                Text { text: hk.a; color: Theme.text-main; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
-                                                Rectangle {
-                                                    width: kbt.preferred-width + 18px; height: 22px; y: 8px; background: Theme.bg-base; border-radius: 4px;
-                                                    kbt := Text {
-                                                        text: hkrow.listening ? "Press keys…" : hk.k;
-                                                        color: Theme.emerald-main; font-size: 11px; font-weight: 700;
-                                                        vertical-alignment: center; horizontal-alignment: center;
-                                                    }
-                                                }
-                                                Rectangle {
-                                                    width: 52px; height: 24px; y: 7px; border-radius: 4px;
-                                                    background: setbtn.has-hover ? Theme.bg-row : transparent;
-                                                    border-width: 1px; border-color: Theme.border-panel;
-                                                    Text { text: "Set"; color: Theme.text-main; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
-                                                    setbtn := TouchArea { clicked => { root.rebind-hotkey(hk.id); } }
-                                                }
-                                            }
-                                        }
-                                        Rectangle {
-                                            height: 38px; background: Theme.bg-card; border-radius: 6px; border-width: 1px; border-color: Theme.border-panel;
-                                            HorizontalLayout {
-                                                padding-left: 12px; padding-right: 12px; spacing: 10px;
-                                                Text { text: "Switch scene"; color: Theme.text-main; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
-                                                Rectangle {
-                                                    width: skbt.preferred-width + 18px; height: 22px; y: 8px; background: Theme.bg-base; border-radius: 4px;
-                                                    skbt := Text { text: "Ctrl + Shift + 1…9"; color: Theme.text-muted; font-size: 11px; font-weight: 700; vertical-alignment: center; horizontal-alignment: center; }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Divider { height: 1px; }
-                    // ---- footer ----
-                    Rectangle {
-                        height: 56px; background: Theme.bg-base; border-bottom-left-radius: 6px; border-bottom-right-radius: 6px;
-                        HorizontalLayout {
-                            padding: 12px; spacing: 10px;
-                            Text {
-                                text: root.settings-status; horizontal-stretch: 1;
-                                color: root.settings-status != "" ? #e0a060 : Theme.text-muted;
-                                font-size: 11px; vertical-alignment: center; overflow: elide;
-                            }
-                            Rectangle {
-                                width: 90px; height: 32px; border-radius: 3px; border-width: 1px; border-color: Theme.border-panel;
-                                background: cta.has-hover ? Theme.bg-row : transparent;
-                                Text { text: "Cancel"; color: Theme.text-main; font-size: 12px; }
-                                cta := TouchArea { clicked => { root.show_settings = false; } }
-                            }
-                            Rectangle {
-                                width: 90px; height: 32px; border-radius: 3px; border-width: 1px; border-color: Theme.border-panel;
-                                background: apt.has-hover ? Theme.bg-row : transparent;
-                                Text { text: "Apply"; color: Theme.text-main; font-size: 12px; }
-                                apt := TouchArea { clicked => { root.apply-settings(); } }
-                            }
-                            Rectangle {
-                                width: 90px; height: 32px; border-radius: 3px; background: Theme.emerald-main;
-                                Text { text: "OK"; color: #000; font-weight: 700; font-size: 12px; }
-                                TouchArea { clicked => { root.apply-settings(); root.show_settings = false; } }
-                            }
-                        }
-                    }
-                }
-            }
+/// Record the current transform (box + crop) of scene `a` / item `s` for undo,
+/// returning false (recording nothing) if the item doesn't exist. Lock checks are
+/// the caller's job. Used before in-place transform edits (align / fit / crop).
+fn record_transform(app: &mut App, a: usize, s: usize) -> bool {
+    let (bx, by, bw, bh, crop) = match app.scenes.get(a).and_then(|sc| sc.items.get(s)) {
+        Some(it) => (it.bx, it.by, it.bw, it.bh, it.item.crop()),
+        None => return false,
+    };
+    push_undo(app, UndoOp::Transform { scene: a, item: s, bx, by, bw, bh, crop });
+    true
+}
+
+/// Re-sync libobs z-order to the list order for scene `i`, including group children
+/// inside their private scenes (#24) — used after an undo that reorders items.
+fn resync_zorder_full(app: &App, i: usize) {
+    resync_zorder(app, i);
+    let items = &app.scenes[i].items;
+    for g in items.iter().filter(|it| it.is_group) {
+        let name = g.name.as_str();
+        let children: Vec<framdrop_engine::SceneItem> =
+            items.iter().filter(|it| it.parent.as_deref() == Some(name)).map(|it| it.item).collect();
+        let n = children.len();
+        for (k, it) in children.iter().enumerate() {
+            it.set_order_position((n - 1 - k) as i32);
         }
     }
 }
 
-// Option tables — the combo index in the UI maps into these. Keep in lockstep
-// with the matching `[string]` model literals in the Slint markup.
-const AUDIO_BITRATES: [i64; 6] = [96, 128, 160, 192, 256, 320];
-const ENCODER_IDS: [&str; 3] = ["auto", "nvenc", "x264"];
-const RATE_CONTROLS: [&str; 3] = ["CBR", "VBR", "CQP"];
-const PRESET_IDS: [&str; 4] = ["performance", "balanced", "quality", "max"];
-const REC_FORMATS: [&str; 4] = ["mp4", "mkv", "flv", "mov"];
-const RESOLUTIONS: [(u32, u32); 5] = [(1920, 1080), (1600, 900), (1280, 720), (854, 480), (640, 360)];
-const FPS_OPTIONS: [u32; 3] = [30, 48, 60];
-const DOWNSCALE_IDS: [&str; 5] = ["none", "bilinear", "bicubic", "lanczos", "area"];
-const SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
-const CHANNEL_IDS: [&str; 2] = ["mono", "stereo"];
-
-/// Clamp a UI combo index into a valid slot of a fixed option table.
-fn idx(i: i32, len: usize) -> usize {
-    (i.max(0) as usize).min(len.saturating_sub(1))
+/// Delete the scene item at `idx` in scene `a`, recording a [`UndoOp::DeleteSource`]
+/// so it can be brought back with Ctrl+Z. Group *children* aren't individually
+/// recreatable (their group context isn't captured), so deleting one resets the
+/// stack instead of recording. The header + all children (a group) ARE recoverable.
+fn delete_item_undoable(app: &mut App, a: usize, idx: usize) {
+    if idx >= app.scenes[a].items.len() { return; }
+    if app.scenes[a].items[idx].parent.is_some() {
+        app.undo.clear();
+        delete_item(app, a, idx);
+        return;
+    }
+    let (start, end) = block_range(&app.scenes[a].items, idx);
+    let descs: Vec<ItemDesc> = app.scenes[a].items[start..end].iter().map(snapshot_item).collect();
+    push_undo(app, UndoOp::DeleteSource { scene: a, at: start, descs });
+    delete_item(app, a, idx);
 }
 
-/// Persisted application settings (serialized to the user config folder). Field
-/// names map to the Settings modal controls; combo selections are stored as
-/// indices into the option tables above.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default)]
-struct Settings {
-    service_index: i32,
-    rtmp_server: String,
-    stream_key: String,
-    video_kbps: i64,
-    audio_bitrate_index: i32,
-    encoder_index: i32,
-    rate_control_index: i32,
-    cq_level: i64,
-    keyint_sec: i64,
-    preset_index: i32,
-    rec_folder: String,
-    rec_format_index: i32,
-    base_res_index: i32,
-    out_res_index: i32,
-    fps_index: i32,
-    downscale_index: i32,
-    sample_rate_index: i32,
-    channels_index: i32,
-    auto_record_with_stream: bool,
-    confirm_before_stop: bool,
-    // Customizable global hotkeys (#12). Missing in old configs → defaults via serde.
-    hotkeys: hotkeys::Config,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            service_index: 0,
-            rtmp_server: YT_INGEST.to_string(),
-            stream_key: String::new(),
-            video_kbps: VIDEO_KBPS,
-            audio_bitrate_index: 2, // 160
-            encoder_index: 0,       // auto
-            rate_control_index: 0,  // CBR
-            cq_level: 23,
-            keyint_sec: 2,
-            preset_index: 2, // quality
-            rec_folder: String::new(),
-            rec_format_index: 0, // mp4
-            base_res_index: 2,   // 1280x720
-            out_res_index: 2,
-            fps_index: 2,       // 60
-            downscale_index: 0, // none
-            sample_rate_index: 1, // 48 kHz
-            channels_index: 1,    // stereo
-            auto_record_with_stream: false,
-            confirm_before_stop: false,
-            hotkeys: hotkeys::Config::default(),
+/// Rename scene `i` to `new` (the shared body of the rename handler and its undo):
+/// renames the libobs scene source and keeps any nested-scene references in sync.
+/// Returns false (no change) for an empty name, a bad index, or a name collision.
+fn rename_scene_to(app: &mut App, i: usize, new: &str) -> bool {
+    let new = new.trim().to_string();
+    if new.is_empty() || i >= app.scenes.len() {
+        return false;
+    }
+    if app.scenes.iter().enumerate().any(|(j, s)| j != i && s.name == new) {
+        return false;
+    }
+    let scene_src = app.scenes[i].scene.as_source();
+    let raw = scene_src.as_raw();
+    scene_src.set_name(&new);
+    app.scenes[i].name = new.clone();
+    for s in &mut app.scenes {
+        for it in &mut s.items {
+            if it._source.as_raw() == raw {
+                it.name = new.clone();
+            }
         }
+    }
+    true
+}
+
+/// Safely remove scene `i` from the live graph (shared by the delete-scene handler
+/// and the undo of an add-scene): move program off it first, detach + release its
+/// sources (group-aware), fix the active/preview indices for the shift, and
+/// re-point the studio preview. No-op when it's the only scene.
+fn remove_scene(app: &mut App, i: usize) {
+    if app.scenes.len() <= 1 || i >= app.scenes.len() {
+        return;
+    }
+    app.clear_interact(); // sources in this scene may be about to be released
+    // If we're deleting the live scene, move program to a survivor FIRST so the
+    // transition stops referencing the scene we're about to destroy.
+    if app.active == i {
+        app.go_to_program(if i == 0 { 1 } else { i - 1 });
+    }
+    // Stop the preview pane from rendering any scene while we release one.
+    if let Some(ps) = &app.preview_pre_state { ps.lock().unwrap().render_source = 0; }
+    app.set_preview_showing(None);
+    let sm = app.scenes.remove(i);
+    for it in &sm.items {
+        if it._source.type_id() == "scene" {
+            it.item.remove();
+            if let Some(ps) = it.group_scene { app.engine.release_scene(&ps); }
+        } else {
+            app.engine.release_source(&it._source);
+        }
+        if let Some(audio) = it.linked_audio.clone() { app.remove_audio_named(&audio); } // #3 co-delete
+    }
+    app.engine.release_scene(&sm.scene);
+    if app.active > i { app.active -= 1; }
+    if app.preview_idx > i { app.preview_idx -= 1; }
+    let last = app.scenes.len() - 1;
+    app.active = app.active.min(last);
+    app.preview_idx = app.preview_idx.min(last);
+    app.selected = 0;
+    app.sync_preview_showing();
+}
+
+/// Pop and apply the most recent undo op. Returns a short label for the toast, or
+/// `None` if the stack was empty. The caller refreshes the UI + persists afterward.
+fn perform_undo(app: &mut App) -> Option<String> {
+    let op = app.undo.pop()?;
+    let label = match op {
+        UndoOp::Transform { scene, item, bx, by, bw, bh, crop } => {
+            if let Some(it) = app.scenes.get_mut(scene).and_then(|s| s.items.get_mut(item)) {
+                it.bx = bx; it.by = by; it.bw = bw; it.bh = bh;
+                it.item.set_box(bx, by, bw, bh);
+                it.item.set_crop(crop.0, crop.1, crop.2, crop.3);
+            }
+            focus_undo_target(app, scene, item);
+            "transform"
+        }
+        UndoOp::Lock { scene, item, locked } => {
+            if let Some(it) = app.scenes.get_mut(scene).and_then(|s| s.items.get_mut(item)) {
+                it.locked = locked;
+                it.item.set_locked(locked);
+            }
+            focus_undo_target(app, scene, item);
+            "lock"
+        }
+        UndoOp::Visible { scene, item, visible } => {
+            if let Some(it) = app.scenes.get(scene).and_then(|s| s.items.get(item)) {
+                it.item.set_visible(visible);
+            }
+            focus_undo_target(app, scene, item);
+            "visibility"
+        }
+        UndoOp::Order { scene, order } => {
+            if scene < app.scenes.len() {
+                let mut remaining = std::mem::take(&mut app.scenes[scene].items);
+                let mut reordered = Vec::with_capacity(remaining.len());
+                for raw in &order {
+                    if let Some(pos) = remaining.iter().position(|it| it._source.as_raw() == *raw) {
+                        reordered.push(remaining.remove(pos));
+                    }
+                }
+                reordered.append(&mut remaining); // keep any unexpected leftovers
+                app.scenes[scene].items = reordered;
+                resync_zorder_full(app, scene);
+            }
+            "reorder"
+        }
+        UndoOp::SceneName { scene, name } => {
+            rename_scene_to(app, scene, &name);
+            "rename"
+        }
+        UndoOp::AddSource { scene, src } => {
+            if let Some(idx) = app.scenes.get(scene).and_then(|s| s.items.iter().position(|it| it._source.as_raw() == src)) {
+                delete_item(app, scene, idx);
+                resync_zorder_full(app, scene);
+                let len = app.scenes[scene].items.len();
+                if app.selected >= len { app.selected = len.saturating_sub(1); }
+            }
+            "add source"
+        }
+        UndoOp::DeleteSource { scene, at, descs } => {
+            if scene < app.scenes.len() {
+                let first_new = app.scenes[scene].items.len();
+                recreate_into(app, scene, &descs, true);
+                let added = app.scenes[scene].items.len() - first_new;
+                if added > 0 {
+                    let len = app.scenes[scene].items.len();
+                    let at = at.min(len - added);
+                    app.scenes[scene].items[at..].rotate_right(added);
+                    resync_zorder_full(app, scene);
+                    app.selected = at;
+                }
+            }
+            "delete source"
+        }
+        UndoOp::AddScene { idx } => {
+            remove_scene(app, idx);
+            "add scene"
+        }
+        UndoOp::DeleteScene { at, name, descs, audio, was_active } => {
+            let at = at.min(app.scenes.len());
+            let scene = app.engine.create_scene(&name);
+            app.scenes.insert(at, SceneModel { name, scene, items: Vec::new(), audio: Vec::new() });
+            if app.active >= at { app.active += 1; }
+            if app.preview_idx >= at { app.preview_idx += 1; }
+            recreate_into(app, at, &descs, true);
+            resync_zorder_full(app, at);
+            // Restore standalone-audio membership (resolved by name).
+            for n in &audio {
+                if let Some(ai) = app.audio.iter().position(|a| &a.name == n) {
+                    app.add_audio_member(at, ai);
+                }
+            }
+            if was_active {
+                app.go_to_program(at);
+            }
+            app.selected = 0;
+            app.sync_preview_showing();
+            "delete scene"
+        }
+    };
+    Some(label.to_string())
+}
+
+/// After an undo that targets scene `scene` / item `item`, make it the edit target
+/// so the user sees the change: select the item, and in studio mode queue that
+/// scene in the preview. Live program isn't switched (an undo shouldn't cut output).
+fn focus_undo_target(app: &mut App, scene: usize, item: usize) {
+    if scene >= app.scenes.len() { return; }
+    if app.studio_mode {
+        app.preview_idx = scene;
+        app.sync_preview_showing();
+    }
+    if item < app.scenes[scene].items.len() {
+        app.selected = item;
     }
 }
 
-impl Settings {
-    /// Build the engine EncoderConfig for the current output selections.
-    fn encoder_config(&self) -> EncoderConfig {
-        EncoderConfig {
-            video_kbps: self.video_kbps,
-            audio_kbps: AUDIO_BITRATES[idx(self.audio_bitrate_index, AUDIO_BITRATES.len())],
-            encoder: ENCODER_IDS[idx(self.encoder_index, ENCODER_IDS.len())].to_string(),
-            rate_control: RATE_CONTROLS[idx(self.rate_control_index, RATE_CONTROLS.len())].to_string(),
-            cq_level: self.cq_level,
-            keyint_sec: self.keyint_sec,
-            preset: PRESET_IDS[idx(self.preset_index, PRESET_IDS.len())].to_string(),
-        }
+/// A unique collection name based on `base` ("Collection", "Collection 2", …).
+fn unique_collection_name(base: &str) -> String {
+    let existing = list_collections();
+    if !existing.iter().any(|n| n == base) { return base.to_string(); }
+    let mut n = 2;
+    loop {
+        let cand = format!("{base} {n}");
+        if !existing.iter().any(|x| x == &cand) { return cand; }
+        n += 1;
     }
-    fn base_res(&self) -> (u32, u32) { RESOLUTIONS[idx(self.base_res_index, RESOLUTIONS.len())] }
-    fn out_res(&self) -> (u32, u32) { RESOLUTIONS[idx(self.out_res_index, RESOLUTIONS.len())] }
-    fn fps(&self) -> u32 { FPS_OPTIONS[idx(self.fps_index, FPS_OPTIONS.len())] }
-    fn downscale(&self) -> &'static str { DOWNSCALE_IDS[idx(self.downscale_index, DOWNSCALE_IDS.len())] }
-    fn sample_rate(&self) -> u32 { SAMPLE_RATES[idx(self.sample_rate_index, SAMPLE_RATES.len())] }
-    fn channels(&self) -> &'static str { CHANNEL_IDS[idx(self.channels_index, CHANNEL_IDS.len())] }
-    fn rec_format(&self) -> &'static str { REC_FORMATS[idx(self.rec_format_index, REC_FORMATS.len())] }
 }
 
-/// Location of the persisted settings file (`%APPDATA%/FramDrop/config.json`).
-fn config_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("FramDrop").join("config.json"))
+/// Replace the live scene/audio graph with `graph` (built by [`build_graph`]),
+/// re-pointing the program transition at the new active scene. The caller has
+/// already torn the old graph down. `collection` becomes the active collection.
+fn install_graph(app: &mut App, graph: LoadedGraph, collection: String) {
+    app.undo.clear(); // a fresh graph invalidates every recorded op's indices
+    app.scenes = graph.scenes;
+    app.audio = graph.audio;
+    app.active = graph.active.min(app.scenes.len().saturating_sub(1));
+    app.selected = 0;
+    app.scene_n = graph.scene_n;
+    app.color_n = graph.color_n;
+    app.preview_idx = app.active;
+    app.collection = collection;
+    // Re-point the program transition (cleared during teardown) at the new scene.
+    app.engine.transition_to_scene(&app.transition, &app.scenes[app.active].scene);
+    app.sync_preview_showing();
+    // Persist the active-collection choice so the next launch reopens it.
+    let mut s = load_settings();
+    s.active_collection = app.collection.clone();
+    save_settings(&s);
 }
 
-/// Default recording directory: the user's Windows "Videos" folder, falling back
-/// to `FRAMDROP_REC_DIR` (dev override) or the current directory.
-fn default_rec_dir() -> String {
-    dirs::video_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .or_else(|| std::env::var("FRAMDROP_REC_DIR").ok())
-        .unwrap_or_else(|| ".".to_string())
+/// Switch the live graph to collection `name` (#27): save the current collection,
+/// tear it down, and load the target (or the default layout for a brand-new one).
+fn switch_collection(app: &mut App, name: &str) {
+    if name == app.collection { return; }
+    save_scene_collection(app);
+    let target = load_collection(name);
+    let (cw, ch) = (app.canvas_w, app.canvas_h);
+    app.teardown_graph();
+    let graph = build_graph(&app.engine, target, cw, ch);
+    install_graph(app, graph, name.to_string());
 }
 
-/// Load persisted settings, falling back to defaults if missing or unreadable.
-fn load_settings() -> Settings {
-    config_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        // Tolerate a UTF-8 BOM from hand-edited files (serde_json rejects it).
-        .and_then(|s| serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')).ok())
+/// Create a fresh collection (default Scene 1 layout), switching to it (#27).
+fn new_collection(app: &mut App) {
+    save_scene_collection(app);
+    let name = unique_collection_name("Collection");
+    let (cw, ch) = (app.canvas_w, app.canvas_h);
+    app.teardown_graph();
+    let graph = build_graph(&app.engine, None, cw, ch);
+    install_graph(app, graph, name);
+    save_scene_collection(app); // write the new collection's file
+}
+
+/// Duplicate the active collection to a new unique name and switch to it (#27).
+fn duplicate_collection(app: &mut App) {
+    save_scene_collection(app);
+    let name = unique_collection_name(&format!("{} copy", app.collection));
+    save_collection(&name, &capture_scene_collection(app));
+    switch_collection(app, &name);
+}
+
+/// Rename the active collection (file + in-memory name), no graph change (#27).
+fn rename_collection(app: &mut App, new: &str) {
+    let new = new.trim();
+    if new.is_empty() || new == app.collection { return; }
+    if list_collections().iter().any(|n| n == new) { return; } // keep names unique
+    save_scene_collection(app);
+    rename_collection_file(&app.collection, new);
+    app.collection = new.to_string();
+    let mut s = load_settings();
+    s.active_collection = app.collection.clone();
+    save_settings(&s);
+}
+
+/// Delete the active collection and switch to another (#27). Always keeps one:
+/// if it was the last, a fresh default-layout collection replaces it.
+fn delete_collection(app: &mut App) {
+    let gone = app.collection.clone();
+    let others: Vec<String> = list_collections().into_iter().filter(|n| n != &gone).collect();
+    if let Some(next) = others.first().cloned() {
+        switch_collection(app, &next); // saves `gone` first, then loads `next`
+        delete_collection_file(&gone);
+    } else {
+        // Last collection: replace it with a fresh default one, then remove the file.
+        let (cw, ch) = (app.canvas_w, app.canvas_h);
+        app.teardown_graph();
+        let graph = build_graph(&app.engine, None, cw, ch);
+        install_graph(app, graph, unique_collection_name("Default"));
+        delete_collection_file(&gone);
+        save_scene_collection(app);
+    }
+}
+
+/// The live scene/audio graph built from a collection (or the default layout),
+/// plus the per-collection studio/transition workspace state.
+struct LoadedGraph {
+    scenes: Vec<SceneModel>,
+    audio: Vec<AudioModel>,
+    active: usize,
+    scene_n: u32,
+    color_n: u32,
+    transition_kind: u8,
+    transition_ms: u32,
+    stinger_path: String,
+    stinger_point_ms: u32,
+    studio_mode: bool,
+}
+
+/// Build the program transition source for the current kind (#11/#36): 0 = cut,
+/// 1 = fade, 2 = stinger video. A stinger with no path (or a missing file) falls
+/// back to a plain fade so program switching never breaks.
+fn make_transition(
+    engine: &Engine, kind: u8, stinger_path: &str, stinger_point_ms: u32, cx: u32, cy: u32,
+) -> Transition {
+    match kind {
+        0 => engine.create_transition("cut_transition", cx, cy),
+        2 if !stinger_path.trim().is_empty() && std::path::Path::new(stinger_path).exists() => {
+            engine.create_stinger_transition(stinger_path, stinger_point_ms as i64, cx, cy)
+        }
+        _ => engine.create_transition("fade_transition", cx, cy),
+    }
+}
+
+/// File name (no directory) of a stinger path, for compact display in the toolbar.
+fn stinger_basename(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default()
 }
 
-/// Write settings to the user config folder (best-effort).
-fn save_settings(s: &Settings) {
-    if let Some(p) = config_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(j) = serde_json::to_string_pretty(s) {
-            let _ = std::fs::write(p, j);
-        }
-    }
+/// Recreate the program transition from the app's current kind/stinger settings,
+/// re-route it onto channel 0, and re-point it at the live scene so the switch is
+/// seamless (#11/#36). Called whenever the kind, stinger file, or stinger point
+/// changes.
+fn rebuild_transition(app: &mut App) {
+    let t = make_transition(
+        &app.engine, app.transition_kind, &app.stinger_path, app.stinger_point_ms,
+        app.canvas_w, app.canvas_h,
+    );
+    app.transition = t;
+    app.engine.set_output_transition(0, &t);
+    let sc = app.scenes[app.active].scene;
+    app.engine.transition_to_scene(&t, &sc);
 }
 
-// ---------------------------------------------------------------------------
-// Scene-collection persistence: the scenes, their sources (type + settings +
-// transform + visibility/lock + filters) and the audio mixer. Stored separately
-// from app Settings so a corrupt/edited scene file can't take settings down.
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct SavedFilter {
-    type_id: String,
-    name: String,
-    #[serde(default = "empty_json")]
-    settings: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct SavedSource {
-    type_id: String,
-    name: String,
-    #[serde(default = "empty_json")]
-    settings: String,
-    #[serde(default)]
-    bx: f32,
-    #[serde(default)]
-    by: f32,
-    #[serde(default)]
-    bw: f32,
-    #[serde(default)]
-    bh: f32,
-    #[serde(default = "yes")]
-    visible: bool,
-    #[serde(default)]
-    locked: bool,
-    #[serde(default)]
-    filters: Vec<SavedFilter>,
-    // Name of an auto-added linked audio source (game/window capture, #3), so it can
-    // be co-deleted even after a restart. None/absent for normal sources.
-    #[serde(default)]
-    linked_audio: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct SavedScene {
-    name: String,
-    #[serde(default)]
-    sources: Vec<SavedSource>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct SavedAudio {
-    type_id: String,
-    name: String,
-    channel: u32,
-    #[serde(default = "one")]
-    volume: f32,
-    #[serde(default)]
-    muted: bool,
-    #[serde(default = "empty_json")]
-    settings: String,
-    #[serde(default)]
-    filters: Vec<SavedFilter>,
-    // Tier 3 per-source audio state (not part of obs_data settings).
-    #[serde(default)]
-    monitor: u8,
-    #[serde(default)]
-    sync_ms: i64,
-    #[serde(default)]
-    ptt: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct SceneCollection {
-    #[serde(default)]
-    scenes: Vec<SavedScene>,
-    #[serde(default)]
-    active: usize,
-    #[serde(default)]
-    audio: Vec<SavedAudio>,
-    // Canvas size the source boxes were authored against, so positions can be
-    // rescaled if the base resolution changed since the collection was saved.
-    // Absent (0) in legacy files written before this was tracked.
-    #[serde(default)]
-    base_w: u32,
-    #[serde(default)]
-    base_h: u32,
-    // Studio mode + transition (#11) workspace state.
-    #[serde(default)]
-    transition_kind: u8,
-    #[serde(default = "default_transition_ms")]
-    transition_ms: u32,
-    #[serde(default)]
-    studio_mode: bool,
-}
-
-fn default_transition_ms() -> u32 { 300 }
-
-fn empty_json() -> String { "{}".into() }
-fn yes() -> bool { true }
-fn one() -> f32 { 1.0 }
-
-/// Location of the persisted scene collection (`%APPDATA%/FramDrop/scenes.json`).
-fn scenes_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("FramDrop").join("scenes.json"))
-}
-
-/// Load the persisted scene collection, or `None` if missing/unreadable/empty.
-fn load_scene_collection() -> Option<SceneCollection> {
-    let sc: SceneCollection = scenes_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())?;
-    if sc.scenes.is_empty() { None } else { Some(sc) }
-}
-
-/// Build a serializable snapshot of the current scenes + audio mixer.
-fn capture_scene_collection(app: &App) -> SceneCollection {
-    let scenes = app.scenes.iter().map(|sm| SavedScene {
-        name: sm.name.clone(),
-        sources: sm.items.iter().map(|it| SavedSource {
-            type_id: it._source.type_id(),
-            name: it.name.clone(),
-            settings: it._source.settings_json(),
-            bx: it.bx, by: it.by, bw: it.bw, bh: it.bh,
-            visible: it.item.is_visible(),
-            locked: it.locked,
-            filters: it._source.filters_detailed().into_iter().map(|f| SavedFilter {
-                type_id: f.type_id, name: f.name, settings: f.settings,
-            }).collect(),
-            linked_audio: it.linked_audio.clone(),
-        }).collect(),
-    }).collect();
-    let audio = app.audio.iter().map(|a| SavedAudio {
-        type_id: a.source.type_id(),
-        name: a.name.clone(),
-        channel: a.channel,
-        volume: a.source.volume(),
-        muted: a.source.muted(),
-        settings: a.source.settings_json(),
-        filters: a.source.filters_detailed().into_iter().map(|f| SavedFilter {
-            type_id: f.type_id, name: f.name, settings: f.settings,
-        }).collect(),
-        monitor: a.source.monitoring_type(),
-        sync_ms: a.source.sync_offset_ms(),
-        ptt: a.ptt,
-    }).collect();
-    SceneCollection {
-        scenes, active: app.active, audio,
-        base_w: app.canvas_w, base_h: app.canvas_h,
-        transition_kind: app.transition_kind,
-        transition_ms: app.transition_ms,
-        studio_mode: app.studio_mode,
-    }
-}
-
-/// Persist the current scenes + audio mixer (best-effort).
-fn save_scene_collection(app: &App) {
-    if let Some(p) = scenes_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(j) = serde_json::to_string_pretty(&capture_scene_collection(app)) {
-            let _ = std::fs::write(p, j);
-        }
-    }
-}
-
-/// Push persisted settings into the Settings-modal UI controls (does not touch
-/// `rec-folder`, which is initialized from the resolved recording directory).
-fn settings_to_ui(ui: &AppWindow, s: &Settings) {
-    ui.set_stream_service_index(s.service_index);
-    ui.set_rtmp_server(SharedString::from(s.rtmp_server.as_str()));
-    ui.set_stream_key(SharedString::from(s.stream_key.as_str()));
-    ui.set_video_bitrate(SharedString::from(s.video_kbps.to_string().as_str()));
-    ui.set_audio_bitrate_index(s.audio_bitrate_index);
-    ui.set_encoder_index(s.encoder_index);
-    ui.set_rate_control_index(s.rate_control_index);
-    ui.set_cq_level(SharedString::from(s.cq_level.to_string().as_str()));
-    ui.set_keyint_sec(SharedString::from(s.keyint_sec.to_string().as_str()));
-    ui.set_preset_index(s.preset_index);
-    ui.set_rec_format_index(s.rec_format_index);
-    ui.set_base_res_index(s.base_res_index);
-    ui.set_out_res_index(s.out_res_index);
-    ui.set_fps_index(s.fps_index);
-    ui.set_downscale_index(s.downscale_index);
-    ui.set_sample_rate_index(s.sample_rate_index);
-    ui.set_channels_index(s.channels_index);
-    ui.set_auto_record_with_stream(s.auto_record_with_stream);
-    ui.set_confirm_before_stop(s.confirm_before_stop);
-    let (bw, bh) = s.base_res();
-    ui.set_canvas_w(bw as f32);
-    ui.set_canvas_h(bh as f32);
-}
-
-/// Read the current Settings-modal control values back into a Settings struct,
-/// clamping the free-text numeric fields to sane ranges.
-fn settings_from_ui(ui: &AppWindow) -> Settings {
-    Settings {
-        service_index: ui.get_stream_service_index(),
-        rtmp_server: ui.get_rtmp_server().to_string(),
-        stream_key: ui.get_stream_key().to_string(),
-        video_kbps: ui.get_video_bitrate().trim().parse::<i64>().unwrap_or(8000).clamp(500, 80_000),
-        audio_bitrate_index: ui.get_audio_bitrate_index(),
-        encoder_index: ui.get_encoder_index(),
-        rate_control_index: ui.get_rate_control_index(),
-        cq_level: ui.get_cq_level().trim().parse::<i64>().unwrap_or(23).clamp(0, 51),
-        keyint_sec: ui.get_keyint_sec().trim().parse::<i64>().unwrap_or(2).clamp(0, 20),
-        preset_index: ui.get_preset_index(),
-        rec_folder: ui.get_rec_folder().to_string(),
-        rec_format_index: ui.get_rec_format_index(),
-        base_res_index: ui.get_base_res_index(),
-        out_res_index: ui.get_out_res_index(),
-        fps_index: ui.get_fps_index(),
-        downscale_index: ui.get_downscale_index(),
-        sample_rate_index: ui.get_sample_rate_index(),
-        channels_index: ui.get_channels_index(),
-        auto_record_with_stream: ui.get_auto_record_with_stream(),
-        confirm_before_stop: ui.get_confirm_before_stop(),
-        // Preserve the live (separately-edited) hotkey bindings on any settings save.
-        hotkeys: hotkeys::config(),
-    }
-}
-
-/// Push the current hotkey bindings into the Settings-modal display strings.
-fn hotkeys_to_ui(ui: &AppWindow) {
-    let c = hotkeys::config();
-    ui.set_hk_stream(SharedString::from(hotkeys::combo_str(c.stream).as_str()));
-    ui.set_hk_record(SharedString::from(hotkeys::combo_str(c.record).as_str()));
-    ui.set_hk_mute(SharedString::from(hotkeys::combo_str(c.mute).as_str()));
-    ui.set_hk_replay(SharedString::from(hotkeys::combo_str(c.replay).as_str()));
-    ui.set_hk_ptt(SharedString::from(hotkeys::vk_name(c.ptt_vk).as_str()));
-    ui.set_hotkeys_enabled(c.enabled);
-    ui.set_hk_listening(0);
-}
-
-struct AudioModel {
-    name: String,
-    source: Source,
-    channel: u32,
-    meter: Volmeter,
-    // Push-to-talk (#10): when true the source is muted until the PTT key is held.
-    ptt: bool,
-}
-
-struct ItemModel {
-    name: String,
-    item: SceneItem,
-    locked: bool,
-    // Canvas-space transform box (top-left x,y and size w,h).
-    bx: f32, by: f32, bw: f32, bh: f32,
-    // Name of an audio source auto-added alongside this one (game/window capture, #3),
-    // removed from the mixer when this source is deleted. None for normal sources.
-    linked_audio: Option<String>,
-    _source: Source,
-}
-
-impl ItemModel {
-    fn apply_box(&self) {
-        self.item.set_box(self.bx, self.by, self.bw, self.bh);
-    }
-}
-struct SceneModel { name: String, scene: Scene, items: Vec<ItemModel> }
-
-struct App {
-    tap: Option<FrameTap>,
-    recording: Option<Recorder>,
-    streaming: Option<Streamer>,
-    scenes: Vec<SceneModel>,
-    active: usize,
-    selected: usize,
-    scene_n: u32,
-    color_n: u32,
-    audio: Vec<AudioModel>,
-    // Current properties-modal session: the target source + list-property key/values.
-    prop_target: Option<Source>,
-    prop_key: String,
-    prop_values: Vec<String>,
-    prop_filter_ptrs: Vec<usize>,
-    prop_filter_names: Vec<String>,
-    // Per-filter editor session.
-    prop_edit_filter: usize,
-    prop_descs: Vec<framdrop_engine::PropDesc>,
-    // Output settings (Settings modal → engine).
-    enc: EncoderConfig,
-    rec_dir: String,
-    rec_format: String,
-    // General app behavior.
-    auto_record: bool,
-    confirm_stop: bool,
-    // Which output a pending in-app confirm dialog will stop, if accepted.
-    pending_stop: Option<PendingStop>,
-    // When the current stream/recording started (for the elapsed-time readouts).
-    stream_start: Option<Instant>,
-    record_start: Option<Instant>,
-    // Previous output byte count + sample time, for computing live bitrate.
-    last_stream_bytes: u64,
-    last_rec_bytes: u64,
-    last_bitrate_at: Option<Instant>,
-    // When the active toast should auto-dismiss.
-    toast_until: Option<Instant>,
-    // Whether the live stream is currently reconnecting (for transition detection).
-    reconnecting: bool,
-    // Live base-canvas size (px). Drives full-canvas source boxes and the
-    // preview overlay mapping; updated when the video pipeline is reconfigured.
+/// Build the runtime scene/audio graph from a parsed collection, or the default
+/// Scene 1 layout when `collection` is None. Recreates every source from its
+/// settings + filters, restores transforms/crop/visibility/z-order, rebuilds the
+/// audio mixer and per-scene audio membership. Shared by startup and the runtime
+/// collection switch (#27) so both go through identical restore logic.
+fn build_graph(
+    engine: &Engine,
+    collection: Option<SceneCollection>,
     canvas_w: u32,
     canvas_h: u32,
-    // Studio mode + transitions (#11). Program is fed through `transition`.
-    transition: Transition,
-    transition_kind: u8, // 0 cut / 1 fade
-    transition_ms: u32,
-    studio_mode: bool,
-    preview_idx: usize,
-    // Replay buffer (#13): rolling last-N-seconds, saved to a clip on demand.
-    replay: Option<ReplayBuffer>,
-    // Zero-copy GPU preview (#15). Present when running the obs_display path; None
-    // when the CPU FrameTap fallback is in use (FRAMDROP_CPU_PREVIEW=1). The shared
-    // PreviewState feeds the GPU draw + the child-window drag handler.
-    preview: Option<Preview>,
-    preview_win: Option<gpu_preview::ChildWindow>,
-    preview_state: Option<std::sync::Arc<std::sync::Mutex<PreviewState>>>,
-    // Studio-mode PREVIEW pane (#5/#11): a second obs_display rendering the queued
-    // (preview_idx) scene, shown left of the program pane only while studio mode is on.
-    preview_pre: Option<Preview>,
-    preview_pre_win: Option<gpu_preview::ChildWindow>,
-    preview_pre_state: Option<std::sync::Arc<std::sync::Mutex<PreviewState>>>,
-    // The queued (studio) scene that currently holds a "showing" reference so its
-    // capture sources produce frames for the PREVIEW pane. None outside studio mode.
-    preview_showing: Option<Scene>,
-    // Drives the child-window placement/visibility/drag-sync; dropped before the
-    // engine (and before `preview`/`preview_win`) at teardown.
-    preview_timer: Option<Timer>,
-    engine: Engine,
-}
-
-#[derive(Clone, Copy)]
-enum PendingStop { Record, Stream }
-
-impl App {
-    /// Index of the scene the user is currently *editing*. In studio mode that's the
-    /// queued PREVIEW scene (`preview_idx`); otherwise it's the live program scene.
-    /// All source add/select/transform handlers operate on this scene so studio-mode
-    /// edits land on the preview, not the program (#5).
-    fn edit_idx(&self) -> usize {
-        let i = if self.studio_mode { self.preview_idx } else { self.active };
-        i.min(self.scenes.len().saturating_sub(1))
-    }
-
-    /// Smallest free global mixer channel (1..=20) not used by an audio source.
-    fn free_audio_channel(&self) -> u32 {
-        (1..=20u32)
-            .find(|ch| !self.audio.iter().any(|a| a.channel == *ch))
-            .unwrap_or(1)
-    }
-
-    /// Add an application-audio capture to the mixer that follows a freshly-added
-    /// game/window capture (#3). `window` (the `[exe]:title:class` token the capture
-    /// source uses) is copied onto the audio source so its loopback follows the same
-    /// process; an empty token leaves it on the default device until the user picks
-    /// one in Properties. The name mirrors the visual source ("<base> Audio").
-    fn add_linked_app_audio(&mut self, base_name: &str, window: &str) -> String {
-        let ch = self.free_audio_channel();
-        let name = format!("{base_name} Audio");
-        let src = self.engine.create_app_audio_capture(&name);
-        if !window.is_empty() {
-            src.set_string("window", window);
-        }
-        self.engine.set_audio_channel(ch, &src);
-        let meter = Volmeter::new(&src);
-        self.audio.push(AudioModel { name: name.clone(), source: src, channel: ch, meter, ptt: false });
-        name
-    }
-
-    /// Remove an audio mixer source by name (used to co-delete a capture's linked
-    /// audio, #3). No-op if not found.
-    fn remove_audio_named(&mut self, name: &str) {
-        if let Some(i) = self.audio.iter().position(|a| a.name == name) {
-            let a = self.audio.remove(i);
-            self.engine.clear_audio_channel(a.channel);
-            self.engine.release_source(&a.source);
-        }
-    }
-
-    /// Make scene `i` the live program, animating through the transition (an
-    /// instant cut when the transition kind is "cut" or duration is 0).
-    fn go_to_program(&mut self, i: usize) {
-        if i >= self.scenes.len() {
-            return;
-        }
-        self.active = i;
-        self.selected = 0;
-        let sc = self.scenes[i].scene;
-        let ms = if self.transition_kind == 0 { 0 } else { self.transition_ms };
-        self.engine.transition_start(&self.transition, &sc, ms);
-    }
-
-    /// Move the studio-preview "showing" reference to `scene` (or release it when
-    /// None), so the queued scene's capture sources actually capture for the
-    /// PREVIEW pane. No-op when the target is unchanged so it's cheap to call often.
-    fn set_preview_showing(&mut self, scene: Option<Scene>) {
-        let want = scene.map(|s| s.source_ptr());
-        let cur = self.preview_showing.map(|s| s.source_ptr());
-        if want == cur {
-            return;
-        }
-        if let Some(old) = self.preview_showing.take() {
-            old.dec_showing();
-        }
-        if let Some(new) = scene {
-            new.inc_showing();
-            self.preview_showing = Some(new);
-        }
-    }
-
-    /// Re-point the preview showing reference at the currently queued scene while in
-    /// studio mode, or drop it otherwise. Call after any studio_mode/preview_idx/scene
-    /// list change.
-    fn sync_preview_showing(&mut self) {
-        let want = if self.studio_mode {
-            self.scenes.get(self.preview_idx).map(|s| s.scene)
+) -> LoadedGraph {
+    let scenes: Vec<SceneModel>;
+    let audio: Vec<AudioModel>;
+    let active: usize;
+    let scene_n: u32;
+    let color_n: u32;
+    let mut transition_kind: u8 = 1;
+    let mut transition_ms: u32 = 300;
+    let mut stinger_path = String::new();
+    let mut stinger_point_ms: u32 = 500;
+    let mut studio_mode = false;
+    if let Some(sc) = collection {
+        transition_kind = sc.transition_kind;
+        transition_ms = if sc.transition_ms == 0 { 300 } else { sc.transition_ms };
+        stinger_path = sc.stinger_path.clone();
+        stinger_point_ms = if sc.stinger_point_ms == 0 { 500 } else { sc.stinger_point_ms };
+        studio_mode = sc.studio_mode;
+        // Saved boxes are in the canvas size they were authored against. If the
+        // base resolution changed since (or the file predates canvas tracking,
+        // where full-canvas boxes were wrongly pinned to the 1280x720 constants),
+        // rescale every box so sources keep their relative placement and a
+        // full-canvas capture still fills the canvas.
+        let (old_w, old_h) = if sc.base_w > 0 && sc.base_h > 0 {
+            (sc.base_w as f32, sc.base_h as f32)
         } else {
-            None
+            (W as f32, H as f32)
         };
-        self.set_preview_showing(want);
-    }
-}
-
-const PALETTE: [u32; 5] = [0xFF1E90FF, 0xFF59C95A, 0xFFD060E0, 0xFF40D0E0, 0xFF4060F0];
-
-fn timestamp() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
-}
-
-/// Blocking Yes/No confirmation (used before stopping an active output when the
-/// "confirm before stopping" general setting is on).
-/// Human-readable readout for a numeric property value (ints render without a
-/// decimal, floats with one), plus the OBS unit suffix (e.g. " dB").
-fn fmt_prop_val(value: f64, kind: u8, suffix: &str) -> String {
-    let num = if kind == 1 {
-        format!("{}", value.round() as i64)
-    } else {
-        format!("{:.1}", value)
-    };
-    format!("{}{}", num, suffix)
-}
-
-/// Build the Slint rows for the filter-properties editor from engine PropDescs.
-fn prop_rows(descs: &[framdrop_engine::PropDesc]) -> Vec<PropRow> {
-    descs
-        .iter()
-        .map(|d| PropRow {
-            key: SharedString::from(d.key.as_str()),
-            label: SharedString::from(d.label.as_str()),
-            kind: d.kind as i32,
-            value: d.value as f32,
-            min: d.min as f32,
-            max: d.max as f32,
-            step: (if d.step > 0.0 { d.step } else { 1.0 }) as f32,
-            options: std::rc::Rc::new(VecModel::from(
-                d.options.iter().map(|o| SharedString::from(o.as_str())).collect::<Vec<_>>(),
-            ))
-            .into(),
-            suffix: SharedString::from(d.suffix.as_str()),
-            value_text: SharedString::from(fmt_prop_val(d.value, d.kind, &d.suffix).as_str()),
-        })
-        .collect()
-}
-
-/// Refresh the filter list in the props modal from the current target source.
-fn set_filters(app: &mut App, filters_m: &VecModel<SharedString>) {
-    if let Some(src) = app.prop_target {
-        let filters = src.list_filters();
-        filters_m.set_vec(
-            filters.iter().map(|(n, _)| SharedString::from(n.as_str())).collect::<Vec<_>>(),
-        );
-        app.prop_filter_names = filters.iter().map(|(n, _)| n.clone()).collect();
-        app.prop_filter_ptrs = filters.into_iter().map(|(_, p)| p).collect();
-    } else {
-        filters_m.set_vec(Vec::new());
-        app.prop_filter_ptrs.clear();
-        app.prop_filter_names.clear();
-    }
-}
-
-/// Populate the Properties modal for `src` (scene source or audio source).
-fn populate_props(ui: &AppWindow, app: &mut App, src: Source, filters_m: &VecModel<SharedString>) {
-    let tid = src.type_id();
-    ui.set_prop_type(SharedString::from(tid.as_str()));
-    app.prop_key.clear();
-    app.prop_values.clear();
-    app.prop_target = Some(src);
-    match tid.as_str() {
-        "browser_source" => ui.set_prop_url(SharedString::from(src.get_string("url").as_str())),
-        "text_gdiplus" => ui.set_prop_text(SharedString::from(src.get_string("text").as_str())),
-        "image_source" => ui.set_prop_file(SharedString::from(src.get_string("file").as_str())),
-        "ffmpeg_source" => {
-            ui.set_prop_file(SharedString::from(src.get_string("local_file").as_str()));
-            ui.set_prop_loop(src.get_bool("looping"));
-        }
-        "dshow_input" | "monitor_capture" | "window_capture" | "wasapi_output_capture" | "wasapi_input_capture" | "wasapi_process_output_capture" => {
-            let key = match tid.as_str() {
-                "dshow_input" => "video_device_id",
-                "monitor_capture" => "monitor_id",
-                "window_capture" | "wasapi_process_output_capture" => "window",
-                _ => "device_id", // wasapi device capture
-            };
-            let opts = src.list_options(key);
-            let labels: Vec<SharedString> = opts.iter().map(|(l, _)| SharedString::from(l.as_str())).collect();
-            ui.set_prop_options(std::rc::Rc::new(VecModel::from(labels)).into());
-            let cur = src.get_string(key);
-            let idx = opts.iter().position(|(_, v)| *v == cur).unwrap_or(0);
-            ui.set_prop_index(idx as i32);
-            app.prop_key = key.to_string();
-            app.prop_values = opts.into_iter().map(|(_, v)| v).collect();
-        }
-        "game_capture" => {
-            // Index 0 is a synthetic "any fullscreen game" entry (value ""),
-            // followed by the real window list. The empty value is the signal
-            // in `on_pick_prop_option` to flip back to any_fullscreen mode.
-            let mut opts: Vec<(String, String)> =
-                vec![("[ Any fullscreen game ]".to_string(), String::new())];
-            opts.extend(src.list_options("window"));
-            let labels: Vec<SharedString> = opts.iter().map(|(l, _)| SharedString::from(l.as_str())).collect();
-            ui.set_prop_options(std::rc::Rc::new(VecModel::from(labels)).into());
-            // Current selection: 0 unless we're in window mode with a known window.
-            let idx = if src.get_string("capture_mode") == "window" {
-                let cur = src.get_string("window");
-                opts.iter().position(|(_, v)| *v == cur && !v.is_empty()).unwrap_or(0)
-            } else {
-                0
-            };
-            ui.set_prop_index(idx as i32);
-            app.prop_key = "window".to_string();
-            app.prop_values = opts.into_iter().map(|(_, v)| v).collect();
-        }
-        _ => {}
-    }
-    // Audio sources get monitoring (#9), sync offset + push-to-talk (#10) controls.
-    if tid == "wasapi_output_capture" || tid == "wasapi_input_capture" || tid == "wasapi_process_output_capture" {
-        ui.set_prop_monitor(src.monitoring_type() as i32);
-        ui.set_prop_sync(src.sync_offset_ms() as i32);
-        let raw = src.as_raw();
-        let ptt = app.audio.iter().find(|a| a.source.as_raw() == raw).map(|a| a.ptt).unwrap_or(false);
-        ui.set_prop_ptt(ptt);
-    }
-    set_filters(app, filters_m);
-    ui.set_show_props(true);
-}
-
-/// Show a transient banner. `error` styles it red and gives it a longer dwell;
-/// the stats timer clears it once `App::toast_until` elapses (or the user ✕s it).
-fn show_toast(ui: &AppWindow, app: &mut App, msg: &str, error: bool) {
-    ui.set_toast_msg(SharedString::from(msg));
-    ui.set_toast_error(error);
-    let secs = if error { 8 } else { 4 };
-    app.toast_until = Some(Instant::now() + Duration::from_secs(secs));
-}
-
-/// Format a duration as H:MM:SS (e.g. "1:04:09" or "0:00:07").
-fn fmt_elapsed(d: Duration) -> String {
-    let s = d.as_secs();
-    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-}
-
-fn refresh(
-    ui: &AppWindow,
-    scenes_m: &VecModel<SceneRow>,
-    sources_m: &VecModel<SourceRow>,
-    audio_m: &VecModel<AudioRow>,
-    app: &App,
-) {
-    audio_m.set_vec(app.audio.iter().map(|a| AudioRow {
-        name: SharedString::from(a.name.as_str()),
-        muted: a.source.muted(),
-        volume: a.source.volume() * 100.0,
-    }).collect::<Vec<_>>());
-    scenes_m.set_vec(app.scenes.iter().enumerate().map(|(i, s)| SceneRow {
-        name: SharedString::from(s.name.as_str()), active: i == app.active,
-    }).collect::<Vec<_>>());
-    // The sources panel + selection follow the scene being *edited* (the queued
-    // PREVIEW scene in studio mode, else the live program scene) — see App::edit_idx.
-    let edit = app.edit_idx();
-    sources_m.set_vec(app.scenes[edit].items.iter().enumerate().map(|(i, it)| SourceRow {
-        name: SharedString::from(it.name.as_str()),
-        visible: it.item.is_visible(),
-        locked: it.locked,
-        selected: i == app.selected,
-    }).collect::<Vec<_>>());
-    let items = &app.scenes[edit].items;
-    let sel = if app.selected < items.len() {
-        let it = &items[app.selected];
-        ui.set_has_sel(true);
-        ui.set_sel_x(it.bx); ui.set_sel_y(it.by); ui.set_sel_w(it.bw); ui.set_sel_h(it.bh);
-        Some((it.item.as_raw(), it.locked, (it.bx, it.by, it.bw, it.bh)))
-    } else {
-        ui.set_has_sel(false);
-        None
-    };
-    // GPU preview (#15) + studio dual preview (#5): mirror the selection/render target
-    // into the obs_display states. The *editable* pane shows the selection box; the
-    // PROGRAM pane in studio mode shows no box (you edit the preview, not the program).
-    // Skip mid-drag so we don't clobber the box the WndProc is actively updating.
-    if !gpu_preview::is_dragging() {
-        let pre_src = app.scenes[edit].scene.source_ptr();
-        if app.studio_mode {
-            // Program pane: live program, no selection overlay.
-            if let Some(ps) = &app.preview_state {
-                let mut s = ps.lock().unwrap();
-                s.render_source = 0; s.sel_item = 0; s.sel_box = None;
-            }
-            // Preview pane: render the queued scene + its selection (editable).
-            if let Some(ps) = &app.preview_pre_state {
-                let mut s = ps.lock().unwrap();
-                s.render_source = pre_src;
-                match sel {
-                    Some((item, locked, b)) => { s.sel_item = item; s.locked = locked; s.sel_box = Some(b); }
-                    None => { s.sel_item = 0; s.sel_box = None; }
+        let sx = canvas_w as f32 / old_w;
+        let sy = canvas_h as f32 / old_h;
+        // Two passes so a saved "scene" source (a nested scene, type_id == "scene")
+        // can reference any other scene regardless of order: first create every scene
+        // empty, then populate items, resolving scene references by name.
+        let mut scene_models: Vec<SceneModel> = sc.scenes.iter().map(|ss| SceneModel {
+            name: ss.name.clone(), scene: engine.create_scene(&ss.name), items: Vec::new(),
+            audio: Vec::new(),
+        }).collect();
+        // Name → scene handle lookup (Scene is Copy), independent of the mutable
+        // borrow of scene_models below.
+        let by_name: Vec<(String, framdrop_engine::Scene)> =
+            scene_models.iter().map(|s| (s.name.clone(), s.scene)).collect();
+        for (si, ss) in sc.scenes.iter().enumerate() {
+            let parent = scene_models[si].scene;
+            let mut items: Vec<ItemModel> = Vec::new();
+            // Source groups (#24): a group is a private nested scene. Children are
+            // added INTO their group's private scene; everything else into `parent`.
+            let mut groups: std::collections::HashMap<String, framdrop_engine::Scene> =
+                std::collections::HashMap::new();
+            for sd in &ss.sources {
+                let (bx, by, bw, bh) = (sd.bx * sx, sd.by * sy, sd.bw * sx, sd.bh * sy);
+                if sd.is_group {
+                    // Recreate the private group scene + nest it in the parent scene.
+                    let priv_scene = engine.create_scene(&sd.name);
+                    let gsrc = priv_scene.as_source();
+                    let gitem = engine.scene_add(&parent, &gsrc);
+                    gitem.set_box(bx, by, bw, bh);
+                    gitem.set_visible(sd.visible);
+                    gitem.set_locked(sd.locked);
+                    groups.insert(sd.name.clone(), priv_scene);
+                    items.push(ItemModel {
+                        name: sd.name.clone(), item: gitem, locked: sd.locked,
+                        bx, by, bw, bh, linked_audio: None,
+                        is_group: true, parent: None, collapsed: sd.collapsed,
+                        group_scene: Some(priv_scene), _source: gsrc,
+                    });
+                    continue;
                 }
-            }
-        } else {
-            // Single program preview, editable (unchanged behavior).
-            if let Some(ps) = &app.preview_state {
-                let mut s = ps.lock().unwrap();
-                s.render_source = 0;
-                match sel {
-                    Some((item, locked, b)) => { s.sel_item = item; s.locked = locked; s.sel_box = Some(b); }
-                    None => { s.sel_item = 0; s.sel_box = None; }
-                }
-            }
-            if let Some(ps) = &app.preview_pre_state {
-                let mut s = ps.lock().unwrap();
-                s.sel_item = 0; s.sel_box = None;
-            }
-        }
-    }
-    // The sources header reflects the scene whose sources are listed (the edit scene).
-    ui.set_active_scene_name(SharedString::from(app.scenes[edit].name.as_str()));
-    ui.set_studio_mode(app.studio_mode);
-    ui.set_preview_index(app.preview_idx.min(app.scenes.len().saturating_sub(1)) as i32);
-    ui.set_replay_active(app.replay.is_some());
-    ui.set_recording(app.recording.is_some());
-    ui.set_streaming(app.streaming.is_some());
-    ui.set_stat_rec(SharedString::from(
-        app.record_start.map(|t| fmt_elapsed(t.elapsed())).unwrap_or_else(|| "00:00:00".into()).as_str(),
-    ));
-    ui.set_stat_live(SharedString::from(
-        app.stream_start.map(|t| fmt_elapsed(t.elapsed())).unwrap_or_else(|| "00:00:00".into()).as_str(),
-    ));
-    // A just-stopped output increments the finalizer count synchronously (in Drop),
-    // so this shows the "FINALIZING…" badge immediately; the stats timer clears it.
-    ui.set_finalizing(framdrop_engine::pending_finalizers() > 0);
-}
-
-/// Global hotkeys (#12) + push-to-talk (#10), via a Win32 low-level keyboard
-/// hook running on its own thread. The hook posts events into a queue that the
-/// UI drains on a timer. Bindings are user-customizable ([`Config`]); the Hotkeys
-/// settings tab puts an action into "listening" mode and the next key combo the
-/// hook sees is captured as the new binding. Scene switch stays Ctrl+Shift+1..9.
-mod hotkeys {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::Mutex;
-    use std::thread;
-
-    use serde::{Deserialize, Serialize};
-
-    /// A key chord: a virtual-key plus required modifier state.
-    #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-    pub struct Combo {
-        pub ctrl: bool,
-        pub shift: bool,
-        pub alt: bool,
-        pub vk: u32,
-    }
-    impl Combo {
-        const fn new(ctrl: bool, shift: bool, alt: bool, vk: u32) -> Combo {
-            Combo { ctrl, shift, alt, vk }
-        }
-    }
-
-    /// The full customizable binding set, persisted in config.json.
-    #[derive(Clone, Copy, Serialize, Deserialize)]
-    pub struct Config {
-        /// Master switch — when false the hook ignores all bindings (and PTT).
-        #[serde(default = "default_true")]
-        pub enabled: bool,
-        pub stream: Combo,
-        pub record: Combo,
-        pub mute: Combo,
-        pub replay: Combo,
-        /// Push-to-talk is a single held key (no modifiers).
-        pub ptt_vk: u32,
-    }
-    fn default_true() -> bool { true }
-    impl Config {
-        pub const fn default_const() -> Config {
-            Config {
-                enabled: true,
-                stream: Combo::new(true, true, false, b'S' as u32),
-                record: Combo::new(true, true, false, b'R' as u32),
-                mute: Combo::new(true, true, false, b'M' as u32),
-                replay: Combo::new(true, true, false, b'B' as u32),
-                ptt_vk: VK_RCONTROL as u32,
-            }
-        }
-    }
-    impl Default for Config {
-        fn default() -> Self {
-            Self::default_const()
-        }
-    }
-
-    // Action ids for the rebinding UI (0 = not listening).
-    pub const ACT_STREAM: u32 = 1;
-    pub const ACT_RECORD: u32 = 2;
-    pub const ACT_MUTE: u32 = 3;
-    pub const ACT_REPLAY: u32 = 4;
-    pub const ACT_PTT: u32 = 5;
-
-    #[derive(Clone, Copy, PartialEq)]
-    pub enum HotEvent {
-        ToggleStream,
-        ToggleRecord,
-        MuteMic,
-        SaveReplay,
-        Scene(usize),
-        PttDown,
-        PttUp,
-        /// A rebind was captured; the UI should re-read [`config`] + persist.
-        Rebound,
-    }
-
-    static EVENTS: Mutex<Vec<HotEvent>> = Mutex::new(Vec::new());
-    static PTT_ENABLED: AtomicBool = AtomicBool::new(false);
-    static PTT_DOWN: AtomicBool = AtomicBool::new(false);
-    static CONFIG: Mutex<Config> = Mutex::new(Config::default_const());
-    /// Action currently capturing a new binding (0 = none).
-    static LISTENING: AtomicU32 = AtomicU32::new(0);
-
-    /// Enable the global push-to-talk key while any source uses PTT.
-    pub fn set_ptt_enabled(on: bool) {
-        PTT_ENABLED.store(on, Ordering::Relaxed);
-    }
-
-    /// Replace the active binding set (called at startup + after a rebind/import).
-    pub fn set_config(c: Config) {
-        *CONFIG.lock().unwrap() = c;
-    }
-    /// Current binding set.
-    pub fn config() -> Config {
-        *CONFIG.lock().unwrap()
-    }
-    /// Put an action (ACT_*) into capture mode; the next key combo becomes its binding.
-    pub fn set_listening(action: u32) {
-        LISTENING.store(action, Ordering::Relaxed);
-    }
-
-    /// Take and clear all pending hotkey events (called from the UI timer).
-    pub fn drain() -> Vec<HotEvent> {
-        EVENTS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
-    }
-
-    fn push(e: HotEvent) {
-        if let Ok(mut q) = EVENTS.lock() {
-            q.push(e);
-        }
-    }
-
-    #[repr(C)]
-    struct KbdLlHookStruct {
-        vk_code: u32,
-        scan_code: u32,
-        flags: u32,
-        time: u32,
-        extra: usize,
-    }
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-    #[repr(C)]
-    struct Msg {
-        hwnd: isize,
-        message: u32,
-        w: usize,
-        l: isize,
-        time: u32,
-        pt: Point,
-    }
-
-    const WH_KEYBOARD_LL: i32 = 13;
-    const HC_ACTION: i32 = 0;
-    const WM_KEYDOWN: usize = 0x0100;
-    const WM_KEYUP: usize = 0x0101;
-    const WM_SYSKEYDOWN: usize = 0x0104;
-    const WM_SYSKEYUP: usize = 0x0105;
-    const VK_RCONTROL: i32 = 0xA3;
-    const VK_CONTROL: i32 = 0x11;
-    const VK_SHIFT: i32 = 0x10;
-    const VK_MENU: i32 = 0x12; // Alt
-
-    /// True for modifier-only keys (can't be the trigger key of an action chord).
-    fn is_modifier(vk: u32) -> bool {
-        matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
-    }
-
-    type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowsHookExW(id: i32, func: HookProc, hmod: isize, thread_id: u32) -> isize;
-        fn CallNextHookEx(hhk: isize, code: i32, w: usize, l: isize) -> isize;
-        fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
-        fn GetAsyncKeyState(vk: i32) -> i16;
-    }
-
-    unsafe extern "system" fn ll_proc(code: i32, wparam: usize, lparam: isize) -> isize {
-        if code == HC_ACTION {
-            let kb = &*(lparam as *const KbdLlHookStruct);
-            let vk = kb.vk_code;
-            let down = wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN;
-            let up = wparam == WM_KEYUP || wparam == WM_SYSKEYUP;
-            let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-            let shift = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-            let alt = (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
-
-            // Capture mode: the next key becomes the binding for the listening action.
-            let listening = LISTENING.load(Ordering::Relaxed);
-            if listening != 0 {
-                if down {
-                    if listening == ACT_PTT {
-                        // PTT accepts any single key, including a modifier (e.g. Right Ctrl).
-                        let mut c = config();
-                        c.ptt_vk = vk;
-                        set_config(c);
-                        LISTENING.store(0, Ordering::Relaxed);
-                        push(HotEvent::Rebound);
-                    } else if !is_modifier(vk) {
-                        let combo = Combo { ctrl, shift, alt, vk };
-                        let mut c = config();
-                        match listening {
-                            ACT_STREAM => c.stream = combo,
-                            ACT_RECORD => c.record = combo,
-                            ACT_MUTE => c.mute = combo,
-                            ACT_REPLAY => c.replay = combo,
-                            _ => {}
+                // A child goes into its group's private scene; else the parent scene.
+                let target = sd.parent.as_ref().and_then(|p| groups.get(p)).copied().unwrap_or(parent);
+                let (item, src) = if sd.type_id == "scene" {
+                    // Nested scene reference: alias the target scene's source. Skip
+                    // self-references and dangling names (scene deleted since save).
+                    match by_name.iter().find(|(n, _)| n == &sd.name) {
+                        Some((_, sc_handle)) if sd.name != ss.name => {
+                            let src = sc_handle.as_source();
+                            (engine.scene_add(&target, &src), src)
                         }
-                        set_config(c);
-                        LISTENING.store(0, Ordering::Relaxed);
-                        push(HotEvent::Rebound);
+                        _ => continue,
                     }
-                    // else: a bare modifier — keep listening for the real key.
-                }
-                return CallNextHookEx(0, code, wparam, lparam);
-            }
-
-            let cfg = config();
-            // Master switch: when hotkeys are disabled the hook stays installed (so the
-            // rebind capture above still works) but fires no actions or PTT.
-            if !cfg.enabled {
-                return CallNextHookEx(0, code, wparam, lparam);
-            }
-            // Push-to-talk: hold/release the bound key (edge-triggered, ignores autorepeat).
-            if vk == cfg.ptt_vk && PTT_ENABLED.load(Ordering::Relaxed) {
-                if down && !PTT_DOWN.swap(true, Ordering::Relaxed) {
-                    push(HotEvent::PttDown);
-                } else if up && PTT_DOWN.swap(false, Ordering::Relaxed) {
-                    push(HotEvent::PttUp);
-                }
-            }
-            if down {
-                let cur = Combo { ctrl, shift, alt, vk };
-                if cur == cfg.stream {
-                    push(HotEvent::ToggleStream);
-                } else if cur == cfg.record {
-                    push(HotEvent::ToggleRecord);
-                } else if cur == cfg.mute {
-                    push(HotEvent::MuteMic);
-                } else if cur == cfg.replay {
-                    push(HotEvent::SaveReplay);
-                } else if ctrl && shift && (0x31..=0x39).contains(&vk) {
-                    // Scene switch stays fixed at Ctrl+Shift+1..9.
-                    push(HotEvent::Scene((vk - 0x31) as usize));
-                }
-            }
-        }
-        CallNextHookEx(0, code, wparam, lparam)
-    }
-
-    /// Install the keyboard hook on a dedicated thread with its own message pump
-    /// (a low-level hook only fires while the installing thread pumps messages).
-    pub fn start() {
-        thread::spawn(|| unsafe {
-            let h = SetWindowsHookExW(WH_KEYBOARD_LL, ll_proc, 0, 0);
-            if h == 0 {
-                return; // hook unavailable; hotkeys simply won't fire
-            }
-            let mut msg = Msg { hwnd: 0, message: 0, w: 0, l: 0, time: 0, pt: Point { x: 0, y: 0 } };
-            while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
-        });
-    }
-
-    /// Human-readable label for a virtual-key code (for the settings UI).
-    pub fn vk_name(vk: u32) -> String {
-        match vk {
-            0x41..=0x5A => ((vk as u8) as char).to_string(), // A-Z
-            0x30..=0x39 => ((vk as u8) as char).to_string(), // 0-9
-            0x70..=0x7B => format!("F{}", vk - 0x6F),         // F1-F12
-            0x20 => "Space".into(),
-            0x0D => "Enter".into(),
-            0x09 => "Tab".into(),
-            0x08 => "Backspace".into(),
-            0x1B => "Esc".into(),
-            0x2D => "Insert".into(),
-            0x2E => "Delete".into(),
-            0x24 => "Home".into(),
-            0x23 => "End".into(),
-            0x21 => "PageUp".into(),
-            0x22 => "PageDown".into(),
-            0x25 => "Left".into(),
-            0x26 => "Up".into(),
-            0x27 => "Right".into(),
-            0x28 => "Down".into(),
-            0xA0 => "LShift".into(),
-            0xA1 => "RShift".into(),
-            0xA2 => "LCtrl".into(),
-            0xA3 => "RCtrl".into(),
-            0xA4 => "LAlt".into(),
-            0xA5 => "RAlt".into(),
-            0x11 => "Ctrl".into(),
-            0x10 => "Shift".into(),
-            0x12 => "Alt".into(),
-            _ => format!("Key {vk}"),
-        }
-    }
-
-    /// "Ctrl + Shift + S" style label for a chord.
-    pub fn combo_str(c: Combo) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if c.ctrl { parts.push("Ctrl".into()); }
-        if c.shift { parts.push("Shift".into()); }
-        if c.alt { parts.push("Alt".into()); }
-        parts.push(vk_name(c.vk));
-        parts.join(" + ")
-    }
-}
-
-/// Zero-copy GPU preview (#15). libobs renders the live program straight into a
-/// native child window via `obs_display` (no CPU readback, no transform drift),
-/// embedded over the Slint `pv` rectangle. The child window's WndProc also owns
-/// the selection move/resize drag (the Slint TouchArea overlay can't receive input
-/// under a native child window), driving the transform live via `apply_box_raw`
-/// and flagging the change so the UI can sync the model for persistence.
-mod gpu_preview {
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use framdrop_engine::PreviewState;
-
-    // Win32 constants.
-    const WS_CHILD: u32 = 0x4000_0000;
-    const WS_VISIBLE: u32 = 0x1000_0000;
-    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-    const WS_CLIPCHILDREN: isize = 0x0200_0000;
-    const GWL_STYLE: i32 = -16;
-    const CS_HREDRAW: u32 = 0x0002;
-    const CS_VREDRAW: u32 = 0x0001;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SW_HIDE: i32 = 0;
-    const SW_SHOWNOACTIVATE: i32 = 4;
-    const WM_ERASEBKGND: u32 = 0x0014;
-    const WM_MOUSEMOVE: u32 = 0x0200;
-    const WM_LBUTTONDOWN: u32 = 0x0201;
-    const WM_LBUTTONUP: u32 = 0x0202;
-    const IDC_ARROW: *const u16 = 32512 as *const u16;
-
-    #[repr(C)]
-    struct WndClassW {
-        style: u32,
-        wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
-        cls_extra: i32,
-        wnd_extra: i32,
-        instance: isize,
-        icon: isize,
-        cursor: isize,
-        background: isize,
-        menu_name: *const u16,
-        class_name: *const u16,
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn RegisterClassW(wc: *const WndClassW) -> u16;
-        fn CreateWindowExW(
-            ex_style: u32, class: *const u16, name: *const u16, style: u32,
-            x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *mut c_void,
-        ) -> isize;
-        fn DefWindowProcW(hwnd: isize, msg: u32, w: usize, l: isize) -> isize;
-        fn DestroyWindow(hwnd: isize) -> i32;
-        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
-        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-        fn SetCapture(hwnd: isize) -> isize;
-        fn ReleaseCapture() -> i32;
-        fn LoadCursorW(inst: isize, name: *const u16) -> isize;
-        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-        fn SetWindowLongPtrW(hwnd: isize, index: i32, val: isize) -> isize;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> isize;
-    }
-
-    /// Raw `*const Mutex<PreviewState>` so the static WndProc can read the live
-    /// selection box + viewport mapping. The Arc is owned by the app for the program
-    /// lifetime, so the pointer stays valid while the window exists.
-    static PV_STATE_PTR: AtomicUsize = AtomicUsize::new(0);
-    static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
-    /// HWND of the currently editable preview (program pane normally, the studio
-    /// PREVIEW pane in studio mode). Mouse drags are ignored on any other child so
-    /// clicking the non-editable program pane doesn't move the queued scene's box.
-    static INTERACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
-
-    /// In-flight selection drag. Touched only on the UI thread (WndProc + timers),
-    /// so a plain Mutex with no cross-thread ordering concerns suffices.
-    struct DragState {
-        active: bool,
-        resizing: bool,
-        last_x: f32,
-        last_y: f32,
-        bx: f32,
-        by: f32,
-        bw: f32,
-        bh: f32,
-        item: usize,
-        dirty: bool,
-    }
-    impl DragState {
-        const fn new() -> DragState {
-            DragState { active: false, resizing: false, last_x: 0.0, last_y: 0.0,
-                bx: 0.0, by: 0.0, bw: 0.0, bh: 0.0, item: 0, dirty: false }
-        }
-    }
-    static DRAG: Mutex<DragState> = Mutex::new(DragState::new());
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// Publish the preview state for the WndProc to read (the editable pane's state).
-    pub fn set_state_ptr(state: &Arc<Mutex<PreviewState>>) {
-        PV_STATE_PTR.store(Arc::as_ptr(state) as usize, Ordering::Release);
-    }
-
-    /// Mark which child window is the editable one (drags on others are ignored).
-    pub fn set_interactive(hwnd: *mut c_void) {
-        INTERACTIVE_HWND.store(hwnd as isize, Ordering::Release);
-    }
-
-    /// True while a drag is in progress (so callers don't clobber the live box).
-    pub fn is_dragging() -> bool {
-        DRAG.lock().unwrap().active
-    }
-
-    /// Take the box of the last-changed drag (item raw ptr + canvas-space box), if any,
-    /// so the UI can write it back to its model for persistence. Clears the dirty flag.
-    pub fn take_drag_commit() -> Option<(usize, f32, f32, f32, f32)> {
-        let mut d = DRAG.lock().unwrap();
-        if d.dirty {
-            d.dirty = false;
-            Some((d.item, d.bx, d.by, d.bw, d.bh))
-        } else {
-            None
-        }
-    }
-
-    unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: usize, l: isize) -> isize {
-        match msg {
-            // obs_display owns the surface — suppress GDI erase to avoid flicker.
-            WM_ERASEBKGND => return 1,
-            WM_LBUTTONDOWN => {
-                // Only the editable pane responds to drags.
-                if hwnd != INTERACTIVE_HWND.load(Ordering::Acquire) {
-                    return DefWindowProcW(hwnd, msg, w, l);
-                }
-                let ptr = PV_STATE_PTR.load(Ordering::Acquire);
-                if ptr == 0 {
-                    return 0;
-                }
-                let st = &*(ptr as *const Mutex<PreviewState>);
-                let (mx, my) = mouse_xy(l);
-                let (view, cw, sel, item, locked) = {
-                    let s = st.lock().unwrap();
-                    (s.view, s.canvas_w, s.sel_box, s.sel_item, s.locked)
-                };
-                if locked {
-                    return 0;
-                }
-                let (bx, by, bw, bh) = match sel {
-                    Some(b) => b,
-                    None => return 0,
-                };
-                if cw <= 0.0 || view.2 <= 0.0 {
-                    return 0;
-                }
-                let scale = view.2 / cw;
-                let cx = (mx - view.0) / scale;
-                let cy = (my - view.1) / scale;
-                let hs = cw * 0.02; // resize-handle size, matches the GPU-drawn handle
-                let on_handle = cx >= bx + bw - hs && cx <= bx + bw && cy >= by + bh - hs && cy <= by + bh;
-                let in_box = cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh;
-                if !on_handle && !in_box {
-                    return 0;
-                }
-                {
-                    let mut d = DRAG.lock().unwrap();
-                    d.active = true;
-                    d.resizing = on_handle;
-                    d.last_x = mx;
-                    d.last_y = my;
-                    d.bx = bx;
-                    d.by = by;
-                    d.bw = bw;
-                    d.bh = bh;
-                    d.item = item;
-                }
-                SetCapture(hwnd);
-                return 0;
-            }
-            WM_MOUSEMOVE => {
-                let ptr = PV_STATE_PTR.load(Ordering::Acquire);
-                if ptr == 0 {
-                    return 0;
-                }
-                let st = &*(ptr as *const Mutex<PreviewState>);
-                let (mx, my) = mouse_xy(l);
-                let mut d = DRAG.lock().unwrap();
-                if !d.active {
-                    return 0;
-                }
-                let (view, cw) = {
-                    let s = st.lock().unwrap();
-                    (s.view, s.canvas_w)
-                };
-                if cw <= 0.0 || view.2 <= 0.0 {
-                    return 0;
-                }
-                let scale = view.2 / cw;
-                let dcx = (mx - d.last_x) / scale;
-                let dcy = (my - d.last_y) / scale;
-                d.last_x = mx;
-                d.last_y = my;
-                if d.resizing {
-                    d.bw = (d.bw + dcx).max(40.0);
-                    d.bh = (d.bh + dcy).max(40.0);
                 } else {
-                    d.bx += dcx;
-                    d.by += dcy;
-                }
-                let (bx, by, bw, bh, item) = (d.bx, d.by, d.bw, d.bh, d.item);
-                d.dirty = true;
-                // Reflect immediately: the GPU-drawn selection box reads sel_box, and
-                // apply_box_raw moves the actual scene item so the picture tracks live.
-                st.lock().unwrap().sel_box = Some((bx, by, bw, bh));
-                framdrop_engine::apply_box_raw(item, bx, by, bw, bh);
-                return 0;
-            }
-            WM_LBUTTONUP => {
-                let mut d = DRAG.lock().unwrap();
-                if d.active {
-                    d.active = false;
-                    d.dirty = true;
-                    ReleaseCapture();
-                }
-                return 0;
-            }
-            _ => {}
-        }
-        DefWindowProcW(hwnd, msg, w, l)
-    }
-
-    fn mouse_xy(l: isize) -> (f32, f32) {
-        let x = (l & 0xFFFF) as i16 as f32;
-        let y = ((l >> 16) & 0xFFFF) as i16 as f32;
-        (x, y)
-    }
-
-    /// A native child window obs renders the preview into. Destroys itself on drop.
-    pub struct ChildWindow {
-        hwnd: isize,
-    }
-    impl ChildWindow {
-        pub fn hwnd(&self) -> *mut c_void {
-            self.hwnd as *mut c_void
-        }
-        pub fn set_geometry(&self, x: i32, y: i32, w: i32, h: i32) {
-            unsafe {
-                SetWindowPos(self.hwnd, 0, x, y, w.max(1), h.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
-        pub fn set_visible(&self, vis: bool) {
-            unsafe {
-                ShowWindow(self.hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
-        }
-    }
-    impl Drop for ChildWindow {
-        fn drop(&mut self) {
-            unsafe {
-                DestroyWindow(self.hwnd);
-            }
-        }
-    }
-
-    /// Create the preview child window parented to `parent` (the Slint window HWND).
-    pub fn create_child(parent: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> Option<ChildWindow> {
-        unsafe {
-            let parent = parent as isize;
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let cls = wide("FramDropPreviewClass");
-            if !CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-                let wc = WndClassW {
-                    style: CS_HREDRAW | CS_VREDRAW,
-                    wnd_proc: Some(wnd_proc),
-                    cls_extra: 0,
-                    wnd_extra: 0,
-                    instance: hinst,
-                    icon: 0,
-                    cursor: LoadCursorW(0, IDC_ARROW),
-                    background: 0,
-                    menu_name: std::ptr::null(),
-                    class_name: cls.as_ptr(),
+                    let src = engine.create_source_with_json(&sd.type_id, &sd.name, &sd.settings);
+                    for f in &sd.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
+                    (engine.scene_add(&target, &src), src)
                 };
-                RegisterClassW(&wc);
+                item.set_box(bx, by, bw, bh);
+                item.set_crop(sd.cl, sd.ct, sd.cr, sd.cb);
+                item.set_visible(sd.visible);
+                item.set_locked(sd.locked);
+                items.push(ItemModel {
+                    name: sd.name.clone(), item, locked: sd.locked, bx, by, bw, bh,
+                    linked_audio: sd.linked_audio.clone(), is_group: false,
+                    parent: sd.parent.clone(), collapsed: false, group_scene: None, _source: src,
+                });
             }
-            let hwnd = CreateWindowExW(
-                0, cls.as_ptr(), std::ptr::null(),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                x, y, w.max(1), h.max(1), parent, 0, hinst, std::ptr::null_mut(),
-            );
-            if hwnd == 0 {
-                return None;
-            }
-            // Exclude the child region from the parent's own painting (no flicker).
-            let style = GetWindowLongPtrW(parent, GWL_STYLE);
-            SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN);
-            Some(ChildWindow { hwnd })
+            // Restore z-order for top-level entries (groups + ungrouped sources); group
+            // children keep their saved order inside their private scene. List index
+            // 0 = front (highest order position).
+            let top: Vec<framdrop_engine::SceneItem> =
+                items.iter().filter(|it| it.parent.is_none()).map(|it| it.item).collect();
+            let n = top.len();
+            for (i, it) in top.iter().enumerate() { it.set_order_position((n - 1 - i) as i32); }
+            scene_models[si].items = items;
         }
+        let scenes_built = scene_models;
+        let audio_built: Vec<AudioModel> = sc.audio.iter().filter_map(|sa| {
+            // If this audio entry belongs to a game/window capture (such a scene item
+            // links to it), bind it to that source instead of creating a standalone
+            // one: the audio is now captured by the source itself (capture_audio) and
+            // mixed through the scene, so it follows the source's video/visibility (and
+            // for game capture, stays synced). This also migrates pre-existing setups
+            // that used a separate process-loopback source — that source is simply not
+            // recreated (no channel, no leak).
+            let embed_src = scenes_built.iter().flat_map(|s| s.items.iter())
+                .find(|it| it.linked_audio.as_deref() == Some(sa.name.as_str())
+                    && matches!(it._source.type_id().as_str(),
+                        "game_capture" | "window_capture" | "ffmpeg_source"))
+                .map(|it| it._source);
+            if let Some(src) = embed_src {
+                // Captures need capture_audio enabled; media (ffmpeg_source) already
+                // outputs audio, so only flip the flag for the capture types.
+                if matches!(src.type_id().as_str(), "game_capture" | "window_capture") {
+                    src.set_bool("capture_audio", true); // idempotent; enables it on migrated sources
+                }
+                src.set_volume(sa.volume);
+                src.set_muted(sa.muted || sa.ptt);
+                src.set_audio_mixers(sa.tracks.max(1) as u32); // #31 recording tracks
+                let meter = Volmeter::new(&src);
+                return Some(AudioModel { name: sa.name.clone(), source: src, embedded: true, meter, ptt: sa.ptt });
+            }
+            let src = engine.create_source_with_json(&sa.type_id, &sa.name, &sa.settings);
+            for f in &sa.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
+            // Standalone audio is no longer placed on a global channel — its scene
+            // membership (built below) is what makes it audible per-scene.
+            src.set_volume(sa.volume);
+            // PTT-enabled sources start muted (the held key unmutes them); honor
+            // the saved hard-mute otherwise.
+            src.set_muted(sa.muted || sa.ptt);
+            src.set_monitoring_type(sa.monitor);
+            src.set_sync_offset_ms(sa.sync_ms);
+            src.set_audio_mixers(sa.tracks.max(1) as u32); // #31 recording tracks
+            let meter = Volmeter::new(&src);
+            Some(AudioModel { name: sa.name.clone(), source: src, embedded: false, meter, ptt: sa.ptt })
+        }).collect();
+        let mut scenes_built = scenes_built;
+        // Build per-scene audio membership (scene-specific audio, #scene-aware-mixer).
+        // With an explicit per-scene `audio` name list (audio_scene_aware files), place
+        // each named standalone source into that scene. Legacy files (no such lists)
+        // are migrated by making every standalone source a member of every scene, which
+        // reproduces the old always-on global-channel behavior.
+        for (si, ss) in sc.scenes.iter().enumerate() {
+            let scene = scenes_built[si].scene;
+            let want: Vec<usize> = if sc.audio_scene_aware {
+                ss.audio.iter()
+                    .filter_map(|n| audio_built.iter().position(|a| &a.name == n && !a.embedded))
+                    .collect()
+            } else {
+                audio_built.iter().enumerate().filter(|(_, a)| !a.embedded).map(|(i, _)| i).collect()
+            };
+            for ai in want {
+                let src = audio_built[ai].source;
+                let item = engine.scene_add(&scene, &src);
+                scenes_built[si].audio.push(AudioMember { src: src.as_raw(), item });
+            }
+        }
+        active = sc.active.min(scenes_built.len().saturating_sub(1));
+        scene_n = scenes_built.len() as u32;
+        color_n = scenes_built.iter().flat_map(|s| s.items.iter()).filter(|it| it._source.type_id() == "color_source").count() as u32;
+        scenes = scenes_built;
+        audio = audio_built;
+    } else {
+        let scene0 = engine.create_scene("Scene 1");
+        let disp = engine.create_display_capture("Display Capture");
+        let disp_item = engine.scene_add(&scene0, &disp);
+        disp_item.set_box(0.0, 0.0, canvas_w as f32, canvas_h as f32);
+        // Desktop + Mic are shared standalone audio sources placed into the scene as
+        // audio-only members (scene-specific audio) rather than on global channels.
+        let desktop = engine.create_audio_output_capture("Desktop Audio");
+        desktop.set_audio_mixers(1); // track 1 only by default (#31)
+        let desktop_meter = Volmeter::new(&desktop);
+        let mic = engine.create_audio_input_capture("Mic / Aux");
+        mic.set_audio_mixers(1);
+        let mic_meter = Volmeter::new(&mic);
+        let desktop_item = engine.scene_add(&scene0, &desktop);
+        let mic_item = engine.scene_add(&scene0, &mic);
+        scenes = vec![SceneModel {
+            name: "Scene 1".into(), scene: scene0,
+            items: vec![ItemModel { name: "Display Capture".into(), item: disp_item, locked: false, bx: 0.0, by: 0.0, bw: canvas_w as f32, bh: canvas_h as f32, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: disp }],
+            audio: vec![
+                AudioMember { src: desktop.as_raw(), item: desktop_item },
+                AudioMember { src: mic.as_raw(), item: mic_item },
+            ],
+        }];
+        audio = vec![
+            AudioModel { name: "Desktop Audio".into(), source: desktop, embedded: false, meter: desktop_meter, ptt: false },
+            AudioModel { name: "Mic / Aux".into(), source: mic, embedded: false, meter: mic_meter, ptt: false },
+        ];
+        active = 0; scene_n = 1; color_n = 0;
     }
+    LoadedGraph { scenes, audio, active, scene_n, color_n, transition_kind, transition_ms, stinger_path, stinger_point_ms, studio_mode }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -2863,94 +1326,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // full-canvas source boxes and saved transforms are in these coordinates.
     let (canvas_w, canvas_h) = settings.base_res();
 
+    // Scene collections (#27): ensure the collections dir exists (migrating a
+    // legacy scenes.json into "Default" once), then load the active collection.
+    ensure_collections();
+    let mut collection_name = settings.active_collection.clone();
+    // If the saved active collection no longer exists, fall back to any available
+    // one (or "Default" when the dir is still empty → default layout below).
+    if load_collection(&collection_name).is_none() {
+        collection_name = list_collections().into_iter().next().unwrap_or_else(|| "Default".to_string());
+    }
+
     // Restore the persisted scene collection (scenes, sources + their transforms
     // / filters, audio mixer), or fall back to the default Scene 1 layout.
-    let scenes: Vec<SceneModel>;
-    let audio: Vec<AudioModel>;
-    let active: usize;
-    let scene_n: u32;
-    let color_n: u32;
-    // Studio/transition workspace state — defaults to a 300 ms fade.
-    let mut transition_kind: u8 = 1;
-    let mut transition_ms: u32 = 300;
-    let mut studio_mode = false;
-    if let Some(sc) = load_scene_collection() {
-        transition_kind = sc.transition_kind;
-        transition_ms = if sc.transition_ms == 0 { 300 } else { sc.transition_ms };
-        studio_mode = sc.studio_mode;
-        // Saved boxes are in the canvas size they were authored against. If the
-        // base resolution changed since (or the file predates canvas tracking,
-        // where full-canvas boxes were wrongly pinned to the 1280x720 constants),
-        // rescale every box so sources keep their relative placement and a
-        // full-canvas capture still fills the canvas.
-        let (old_w, old_h) = if sc.base_w > 0 && sc.base_h > 0 {
-            (sc.base_w as f32, sc.base_h as f32)
-        } else {
-            (W as f32, H as f32)
-        };
-        let sx = canvas_w as f32 / old_w;
-        let sy = canvas_h as f32 / old_h;
-        scenes = sc.scenes.iter().map(|ss| {
-            let scene = engine.create_scene(&ss.name);
-            let items: Vec<ItemModel> = ss.sources.iter().map(|sd| {
-                let src = engine.create_source_with_json(&sd.type_id, &sd.name, &sd.settings);
-                for f in &sd.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
-                let item = engine.scene_add(&scene, &src);
-                let (bx, by, bw, bh) = (sd.bx * sx, sd.by * sy, sd.bw * sx, sd.bh * sy);
-                item.set_box(bx, by, bw, bh);
-                item.set_visible(sd.visible);
-                item.set_locked(sd.locked);
-                ItemModel { name: sd.name.clone(), item, locked: sd.locked, bx, by, bw, bh, linked_audio: sd.linked_audio.clone(), _source: src }
-            }).collect();
-            // Restore z-order: list index 0 = front (highest order position).
-            let len = items.len();
-            for (i, it) in items.iter().enumerate() { it.item.set_order_position((len - 1 - i) as i32); }
-            SceneModel { name: ss.name.clone(), scene, items }
-        }).collect();
-        audio = sc.audio.iter().map(|sa| {
-            let src = engine.create_source_with_json(&sa.type_id, &sa.name, &sa.settings);
-            for f in &sa.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
-            engine.set_audio_channel(sa.channel, &src);
-            src.set_volume(sa.volume);
-            // PTT-enabled sources start muted (the held key unmutes them); honor
-            // the saved hard-mute otherwise.
-            src.set_muted(sa.muted || sa.ptt);
-            src.set_monitoring_type(sa.monitor);
-            src.set_sync_offset_ms(sa.sync_ms);
-            let meter = Volmeter::new(&src);
-            AudioModel { name: sa.name.clone(), source: src, channel: sa.channel, meter, ptt: sa.ptt }
-        }).collect();
-        active = sc.active.min(scenes.len().saturating_sub(1));
-        scene_n = scenes.len() as u32;
-        color_n = scenes.iter().flat_map(|s| s.items.iter()).filter(|it| it._source.type_id() == "color_source").count() as u32;
-    } else {
-        let scene0 = engine.create_scene("Scene 1");
-        let disp = engine.create_display_capture("Display Capture");
-        let disp_item = engine.scene_add(&scene0, &disp);
-        disp_item.set_box(0.0, 0.0, canvas_w as f32, canvas_h as f32);
-        let desktop = engine.create_audio_output_capture("Desktop Audio");
-        engine.set_audio_channel(1, &desktop);
-        let desktop_meter = Volmeter::new(&desktop);
-        let mic = engine.create_audio_input_capture("Mic / Aux");
-        engine.set_audio_channel(2, &mic);
-        let mic_meter = Volmeter::new(&mic);
-        scenes = vec![SceneModel {
-            name: "Scene 1".into(), scene: scene0,
-            items: vec![ItemModel { name: "Display Capture".into(), item: disp_item, locked: false, bx: 0.0, by: 0.0, bw: canvas_w as f32, bh: canvas_h as f32, linked_audio: None, _source: disp }],
-        }];
-        audio = vec![
-            AudioModel { name: "Desktop Audio".into(), source: desktop, channel: 1, meter: desktop_meter, ptt: false },
-            AudioModel { name: "Mic / Aux".into(), source: mic, channel: 2, meter: mic_meter, ptt: false },
-        ];
-        active = 0; scene_n = 1; color_n = 0;
-    }
+    let LoadedGraph { scenes, audio, active, scene_n, color_n, transition_kind, transition_ms, stinger_path, stinger_point_ms, studio_mode }
+        = build_graph(&engine, load_collection(&collection_name), canvas_w, canvas_h);
     // Program is fed through a transition source (#11): a scene switch can be an
-    // instant cut or a fade, and studio mode commits the previewed scene on Take.
-    // The kind/duration come from persisted Settings.
-    let transition = engine.create_transition(
-        if transition_kind == 0 { "cut_transition" } else { "fade_transition" },
-        canvas_w, canvas_h,
-    );
+    // instant cut, a fade, or a stinger video (#36). studio mode commits the
+    // previewed scene on Take. The kind/duration come from the persisted collection.
+    let transition = make_transition(&engine, transition_kind, &stinger_path, stinger_point_ms, canvas_w, canvas_h);
     engine.set_output_transition(0, &transition);
     engine.transition_to_scene(&transition, &scenes[active].scene);
     engine.init_audio_monitoring();
@@ -2999,11 +1392,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keep_tap = !use_gpu_preview || dump_frame.is_some();
     let tap = if keep_tap { Some(tap) } else { drop(tap); None };
 
+    // Seed the dynamic hotkey list (#12) from the persisted bindings; rebuild_hotkeys
+    // (called just after construction) reconciles it with the live scene/source graph.
+    let hotkeys_enabled = settings.hotkeys_enabled;
+    let saved_hotkeys: Vec<Hotkey> = settings.hotkey_binds.iter()
+        .filter_map(|sh| hotkeys::HotAction::from_key(&sh.key)
+            .map(|action| Hotkey { id: 0, action, combo: Some(sh.combo) }))
+        .collect();
+
     let app = Rc::new(RefCell::new(App {
         tap, recording: None, streaming: None,
         scenes,
         audio,
         active, selected: 0, scene_n, color_n,
+        add_category: "all".into(), add_search: String::new(), add_selected: None,
+        interacting: None,
         prop_target: None, prop_key: String::new(), prop_values: Vec::new(),
         prop_filter_ptrs: Vec::new(), prop_filter_names: Vec::new(),
         prop_edit_filter: 0, prop_descs: Vec::new(),
@@ -3020,6 +1423,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         transition,
         transition_kind,
         transition_ms,
+        stinger_path,
+        stinger_point_ms,
         studio_mode,
         preview_idx: active,
         replay: None,
@@ -3031,8 +1436,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preview_pre_state: None,
         preview_showing: None,
         preview_timer: None,
+        interact_preview: None,
+        interact_win: None,
+        hotkeys: saved_hotkeys,
+        hotkeys_enabled,
+        listening_hotkey: None,
+        collection: collection_name,
+        undo: Vec::new(),
+        pending_transform: None,
         engine,
     }));
+    // Reconcile saved bindings with the current scenes/sources + push them to the hook.
+    app.borrow_mut().rebuild_hotkeys();
 
     let ui = AppWindow::new()?;
     {
@@ -3053,15 +1468,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_prop_filters(filters_m.clone().into());
     ui.set_filter_props(filter_props_m.clone().into());
     ui.set_nvafx_available(framdrop_engine::source_type_available("nvidia_audiofx_filter"));
+    // Encoder picker (#29): list what this libobs build actually offers (Auto + the
+    // available H.264 encoders), so settings_to_ui can map the saved id to an index.
+    let _ = config::AVAILABLE_ENCODERS.set({
+        let mut v = vec![("auto".to_string(), "Auto (best available)".to_string())];
+        v.extend(framdrop_engine::available_video_encoders());
+        v
+    });
+    ui.set_encoders(Rc::new(VecModel::from(
+        config::encoder_list().iter().map(|(_, l)| SharedString::from(l.as_str())).collect::<Vec<_>>(),
+    )).into());
     settings_to_ui(&ui, &settings);
-    // Load persisted hotkey bindings into the live hook config + display strings (#12).
-    hotkeys::set_config(settings.hotkeys);
-    hotkeys_to_ui(&ui);
+    // Populate the (dynamic, scene-grouped) hotkey rows + master enable (#12).
+    ui.set_hotkeys_enabled(app.borrow().hotkeys_enabled);
+    set_hotkey_rows(&ui, &app.borrow());
+    set_collections(&ui, &app.borrow());
+    set_stream_targets(&ui);
     ui.set_rec_folder(SharedString::from(rec_dir.as_str()));
     {
         let a = app.borrow();
         ui.set_transition_index(a.transition_kind as i32);
         ui.set_transition_ms(SharedString::from(a.transition_ms.to_string().as_str()));
+        ui.set_stinger_path(SharedString::from(a.stinger_path.as_str()));
+        ui.set_stinger_name(SharedString::from(stinger_basename(&a.stinger_path).as_str()));
+        ui.set_stinger_point(SharedString::from(a.stinger_point_ms.to_string().as_str()));
     }
     refresh(&ui, &scenes_m, &sources_m, &audio_m, &app.borrow());
 
@@ -3071,7 +1501,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
             ui.$setter(move |$($arg: $argty)?| {
                 { #[allow(unused_mut)] let mut $app = app_rc.borrow_mut(); $body }
-                if let Some(ui) = uiw.upgrade() { refresh(&ui, &sm, &srm, &am, &app_rc.borrow()); }
+                // Regenerate per-scene/source hotkey rows (auto add/remove with sources).
+                app_rc.borrow_mut().rebuild_hotkeys();
+                if let Some(ui) = uiw.upgrade() {
+                    refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                    set_hotkey_rows(&ui, &app_rc.borrow());
+                }
                 // Persist scenes/sources/filters/audio after every discrete change
                 // (continuous drag/volume handlers are wired manually and excluded).
                 save_scene_collection(&app_rc.borrow());
@@ -3082,6 +1517,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     on!(on_switch_scene, |app, idx: i32| {
         let i = idx as usize;
         if i >= app.scenes.len() { return; }
+        app.clear_interact();
         if app.studio_mode {
             // Studio mode: clicking a scene queues it as the preview; "Take"
             // commits it to program. The edit target becomes this scene.
@@ -3099,43 +1535,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while app.scenes.iter().any(|s| s.name == format!("Scene {n}")) { n += 1; }
         app.scene_n = n; let name = format!("Scene {n}");
         let sc = app.engine.create_scene(&name);
-        app.scenes.push(SceneModel { name, scene: sc, items: Vec::new() });
+        app.scenes.push(SceneModel { name, scene: sc, items: Vec::new(), audio: Vec::new() });
         let new_idx = app.scenes.len() - 1;
+        // New scenes inherit the first scene's standalone audio (Mic + Desktop by
+        // default), so a fresh scene has your voice/desktop without re-adding them.
+        let inherit: Vec<usize> = app.scenes.first()
+            .map(|s| s.audio.iter().map(|m| m.src).collect())
+            .unwrap_or_default();
+        for raw in inherit {
+            if let Some(ai) = app.audio.iter().position(|a| a.source.as_raw() == raw) {
+                app.add_audio_member(new_idx, ai);
+            }
+        }
         if app.studio_mode { app.preview_idx = new_idx; } else { app.go_to_program(new_idx); }
         app.sync_preview_showing();
+        push_undo(&mut app, UndoOp::AddScene { idx: new_idx });
     });
+    {
+        // Manually wired (the `on!` macro supports only one argument).
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_rename_scene(move |idx, name| {
+            {
+                let mut app = app_rc.borrow_mut();
+                let i = idx as usize;
+                if i >= app.scenes.len() { return; }
+                let old = app.scenes[i].name.clone();
+                // Rename the libobs scene source + sync nested-scene references; record
+                // the old name for undo only when the rename actually took effect.
+                if rename_scene_to(&mut app, i, name.as_str()) {
+                    push_undo(&mut app, UndoOp::SceneName { scene: i, name: old });
+                }
+            }
+            app_rc.borrow_mut().rebuild_hotkeys();
+            if let Some(ui) = uiw.upgrade() {
+                refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                set_hotkey_rows(&ui, &app_rc.borrow());
+            }
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
     on!(on_delete_scene, |app, idx: i32| {
         let i = idx as usize;
         if app.scenes.len() <= 1 || i >= app.scenes.len() { return; } // always keep one scene
-        // If we're deleting the live scene, move program to a survivor FIRST so the
-        // transition stops referencing the scene we're about to destroy.
-        if app.active == i {
-            app.go_to_program(if i == 0 { 1 } else { i - 1 });
-        }
-        // Stop the preview pane from rendering any scene while we release one (the
-        // graphics thread must not touch a source being destroyed); refresh re-seeds it.
-        if let Some(ps) = &app.preview_pre_state { ps.lock().unwrap().render_source = 0; }
-        // Release the preview showing ref before any scene is destroyed (it may point
-        // at the one we're removing); re-established at the end against the shifted idx.
-        app.set_preview_showing(None);
-        // Remove + release: child sources first, then the scene (matches teardown order).
-        let sm = app.scenes.remove(i);
-        for it in &sm.items {
-            app.engine.release_source(&it._source);
-            if let Some(audio) = it.linked_audio.clone() { app.remove_audio_named(&audio); } // #3 co-delete
-        }
-        app.engine.release_scene(&sm.scene);
-        // Fix up indices for the removal shift.
-        if app.active > i { app.active -= 1; }
-        if app.preview_idx > i { app.preview_idx -= 1; }
-        let last = app.scenes.len() - 1;
-        app.active = app.active.min(last);
-        app.preview_idx = app.preview_idx.min(last);
-        app.selected = 0;
-        app.sync_preview_showing();
+        // Snapshot the scene for undo BEFORE anything is released (settings/filters
+        // are read from the live sources). Group children/nested scenes recreate via
+        // the same path as duplicate; standalone-audio membership is restored by name.
+        let was_active = app.active == i;
+        let descs: Vec<ItemDesc> = app.scenes[i].items.iter().map(snapshot_item).collect();
+        let audio: Vec<String> = app.scenes[i].audio.iter()
+            .filter_map(|m| app.audio.iter().find(|a| a.source.as_raw() == m.src).map(|a| a.name.clone()))
+            .collect();
+        let name = app.scenes[i].name.clone();
+        push_undo(&mut app, UndoOp::DeleteScene { at: i, name, descs, audio, was_active });
+        remove_scene(&mut app, i);
     });
     // --- studio mode + transitions (#11) ---
     on!(on_set_studio_mode, |app, on: bool| {
+        app.clear_interact(); // the editable pane/target changes with studio mode
         app.studio_mode = on;
         if on {
             // Stage a DIFFERENT scene in the preview when one exists, so edits to the
@@ -3148,22 +1605,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.sync_preview_showing();
     });
     on!(on_set_transition, |app, idx: i32| {
-        let kind = idx as u8;
-        app.transition_kind = kind;
-        // Recreate the transition source as the new type, re-route it to program,
-        // and re-point it at the current scene so the live output is uninterrupted.
-        let type_id = if kind == 0 { "cut_transition" } else { "fade_transition" };
-        let t = app.engine.create_transition(type_id, app.canvas_w, app.canvas_h);
-        app.transition = t;
-        app.engine.set_output_transition(0, &t);
-        let sc = app.scenes[app.active].scene;
-        app.engine.transition_to_scene(&t, &sc);
+        app.transition_kind = idx as u8;
+        rebuild_transition(&mut app);
     });
     on!(on_set_transition_ms, |app, txt: SharedString| {
         if let Ok(v) = txt.as_str().trim().parse::<u32>() {
             app.transition_ms = v.clamp(0, 10_000);
         }
     });
+    // Stinger (#36): pick a video / set the swap point. Both rebuild the program
+    // transition so the change takes effect on the next scene switch.
+    on!(on_set_stinger_path, |app, path: SharedString| {
+        app.stinger_path = path.as_str().to_string();
+        rebuild_transition(&mut app);
+    });
+    on!(on_set_stinger_point, |app, txt: SharedString| {
+        if let Ok(v) = txt.as_str().trim().parse::<u32>() {
+            app.stinger_point_ms = v.clamp(0, 60_000);
+            if app.transition_kind == 2 { rebuild_transition(&mut app); }
+        }
+    });
+    {
+        // Browse for the stinger video file (rfd is allowed; native MessageDialog is not).
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_pick_stinger(move || {
+            let file = rfd::FileDialog::new()
+                .add_filter("Video", &["mp4", "mov", "mkv", "webm", "avi", "flv", "ts", "m4v"])
+                .pick_file();
+            if let (Some(path), Ok(mut app)) = (file, app_rc.try_borrow_mut()) {
+                let p = path.to_string_lossy().to_string();
+                app.stinger_path = p.clone();
+                rebuild_transition(&mut app);
+                if let Some(ui) = uiw.upgrade() {
+                    ui.set_stinger_path(SharedString::from(p.as_str()));
+                    ui.set_stinger_name(SharedString::from(stinger_basename(&p).as_str()));
+                }
+            }
+        });
+    }
     on!(on_take_transition, |app| {
         if app.studio_mode {
             let p = app.preview_idx;
@@ -3235,36 +1714,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let any_ptt = app.audio.iter().any(|a| a.ptt);
         hotkeys::set_ptt_enabled(any_ptt);
     });
-    on!(on_select_source, |app, idx: i32| { app.selected = idx as usize; });
+    // Recording-track assignment (#31): flip a track bit on the open audio source.
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_toggle_audio_track(move |t| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            {
+                let app = app_rc.borrow();
+                if let Some(src) = app.prop_target {
+                    let mut mask = src.audio_mixers();
+                    mask ^= 1u32 << (t as u32);
+                    if mask == 0 { mask = 1; } // never leave a source on no track
+                    src.set_audio_mixers(mask);
+                    ui.set_prop_tracks(mask as i32);
+                }
+            }
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
+    // Pause / resume the in-progress recording (#31).
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_toggle_record_pause(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let app = app_rc.borrow();
+            if let Some(rec) = app.recording.as_ref() {
+                rec.set_paused(!rec.is_paused());
+                ui.set_record_paused(rec.is_paused());
+            }
+        });
+    }
+    on!(on_select_source, |app, idx: i32| { app.clear_interact(); app.selected = idx as usize; });
     on!(on_toggle_source_visible, |app, idx: i32| {
-        let a = app.edit_idx();
-        if let Some(it) = app.scenes[a].items.get(idx as usize) { it.item.set_visible(!it.item.is_visible()); }
+        let a = app.edit_idx(); let i = idx as usize;
+        if i < app.scenes[a].items.len() {
+            let item = app.scenes[a].items[i].item; // Copy handle: release the borrow
+            let was = item.is_visible();
+            item.set_visible(!was);
+            push_undo(&mut app, UndoOp::Visible { scene: a, item: i, visible: was });
+        }
     });
     on!(on_toggle_source_lock, |app, idx: i32| {
         let a = app.edit_idx(); let i = idx as usize;
         if i < app.scenes[a].items.len() {
-            let nl = !app.scenes[a].items[i].locked;
-            app.scenes[a].items[i].locked = nl;
-            app.scenes[a].items[i].item.set_locked(nl);
+            let was = app.scenes[a].items[i].locked;
+            push_undo(&mut app, UndoOp::Lock { scene: a, item: i, locked: was });
+            app.scenes[a].items[i].locked = !was;
+            app.scenes[a].items[i].item.set_locked(!was);
         }
     });
     on!(on_delete_source, |app, idx: i32| {
+        app.clear_interact(); // a deleted source must not keep receiving forwarded input
         let a = app.edit_idx(); let i = idx as usize;
-        if i < app.scenes[a].items.len() {
-            let it = app.scenes[a].items.remove(i);
-            it.item.remove();
-            // Release the underlying libobs source too — not just the scene item.
-            // Otherwise the source lingers (leaked + its name stays registered, so a
-            // re-added default source becomes "Desktop Audio 2" etc.), and the on!
-            // macro's save still re-captures nothing for it, but the duplicate name bug
-            // remains. Releasing fully removes it (and its settings) from the next save.
-            app.engine.release_source(&it._source);
-            // Co-delete an auto-linked audio source (game/window capture, #3).
-            if let Some(audio) = it.linked_audio.clone() { app.remove_audio_named(&audio); }
-            if app.selected >= app.scenes[a].items.len() {
-                app.selected = app.scenes[a].items.len().saturating_sub(1);
-            }
+        // Releasing fully removes the source (and its registered name) so a re-added
+        // default doesn't collide ("Desktop Audio 2"). Group-aware (#24): a group
+        // also deletes its children + private scene. Undoable (Ctrl+Z) via snapshot.
+        delete_item_undoable(&mut app, a, i);
+        if app.selected >= app.scenes[a].items.len() {
+            app.selected = app.scenes[a].items.len().saturating_sub(1);
         }
+        resync_zorder(&app, a);
     });
     {
         let app_rc = app.clone(); let uiw = ui.as_weak();
@@ -3276,149 +1785,277 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let len = app.scenes[a].items.len();
                 if len == 0 { return; }
                 let from = from as usize;
+                if from >= len { return; }
+                // Drag-reorder is for flat lists; once the scene has groups, the
+                // block structure makes raw index moves ambiguous — use the
+                // context-menu Move Up/Down (group-aware) instead (#24).
+                if app.scenes[a].items.iter().any(|it| it.is_group || it.parent.is_some()) {
+                    return;
+                }
                 let to = ((from as f32 + delta).round() as i64).clamp(0, len as i64 - 1) as usize;
-                if to == from || from >= len { return; }
+                if to == from { return; }
+                let order = scene_order(&app, a);
+                push_undo(&mut app, UndoOp::Order { scene: a, order });
                 let it = app.scenes[a].items.remove(from);
                 app.scenes[a].items.insert(to, it);
                 app.selected = to;
-                // Sync OBS z-order to the list order (top of list = front).
-                for (i, item) in app.scenes[a].items.iter().enumerate() {
-                    item.item.set_order_position((len - 1 - i) as i32);
-                }
+                resync_zorder(&app, a); // top of list = front
             }
             if let Some(ui) = uiw.upgrade() { refresh(&ui, &sm, &srm, &am, &app_rc.borrow()); }
             save_scene_collection(&app_rc.borrow());
         });
     }
     on!(on_remove_selected, |app| {
+        app.clear_interact(); // a deleted source must not keep receiving forwarded input
         let a = app.edit_idx(); let i = app.selected;
-        if i < app.scenes[a].items.len() {
-            let it = app.scenes[a].items.remove(i);
-            it.item.remove();
-            app.engine.release_source(&it._source); // fully release (see on_delete_source)
-            if let Some(audio) = it.linked_audio.clone() { app.remove_audio_named(&audio); } // #3 co-delete
-            if app.selected > 0 && app.selected >= app.scenes[a].items.len() { app.selected = app.scenes[a].items.len().saturating_sub(1); }
+        delete_item_undoable(&mut app, a, i); // group-aware (#24); see on_delete_source
+        if app.selected > 0 && app.selected >= app.scenes[a].items.len() {
+            app.selected = app.scenes[a].items.len().saturating_sub(1);
+        }
+        resync_zorder(&app, a);
+    });
+    on!(on_duplicate_source, |app, idx: i32| {
+        duplicate_source(&mut app, idx as usize);
+    });
+    on!(on_duplicate_scene, |app, idx: i32| {
+        duplicate_scene(&mut app, idx as usize);
+    });
+    // --- source groups (#24) ---
+    on!(on_group_source, |app, idx: i32| { group_selected(&mut app, idx as usize); });
+    on!(on_ungroup_source, |app, idx: i32| { ungroup_group(&mut app, idx as usize); });
+    on!(on_remove_from_group, |app, idx: i32| { remove_from_group(&mut app, idx as usize); });
+    on!(on_toggle_group_collapse, |app, idx: i32| { toggle_group_collapse(&mut app, idx as usize); });
+    {
+        // Two args (index + group name) → wired manually (the `on!` macro is single-arg).
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_add_to_group(move |idx, group| {
+            add_to_group(&mut app_rc.borrow_mut(), idx as usize, group.as_str());
+            app_rc.borrow_mut().rebuild_hotkeys();
+            if let Some(ui) = uiw.upgrade() {
+                refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                set_hotkey_rows(&ui, &app_rc.borrow());
+            }
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
+    // --- scene collections (#27) ---
+    // Manually wired (these swap the whole graph, so they also refresh the
+    // collections dropdown via set_collections, which the `on!` macro doesn't).
+    macro_rules! on_collection {
+        ($setter:ident, |$app:ident $(, $arg:ident: $argty:ty)?| $body:block) => {{
+            let app_rc = app.clone(); let uiw = ui.as_weak();
+            let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+            ui.$setter(move |$($arg: $argty)?| {
+                { #[allow(unused_mut)] let mut $app = app_rc.borrow_mut(); $body }
+                app_rc.borrow_mut().rebuild_hotkeys();
+                if let Some(ui) = uiw.upgrade() {
+                    refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                    set_hotkey_rows(&ui, &app_rc.borrow());
+                    set_collections(&ui, &app_rc.borrow());
+                }
+                save_scene_collection(&app_rc.borrow());
+            });
+        }};
+    }
+    on_collection!(on_switch_collection, |app, idx: i32| {
+        let names = scenes::list_collections();
+        if let Some(name) = names.get(idx as usize).cloned() {
+            switch_collection(&mut app, &name);
         }
     });
+    on_collection!(on_new_collection, |app| { new_collection(&mut app); });
+    on_collection!(on_duplicate_collection, |app| { duplicate_collection(&mut app); });
+    on_collection!(on_delete_collection, |app| { delete_collection(&mut app); });
+    on_collection!(on_rename_collection, |app, name: SharedString| {
+        rename_collection(&mut app, name.as_str());
+    });
     on!(on_move_up, |app| {
+        // Group-aware (#24): a child reorders within its group; a top-level entry
+        // (leaf or group) moves above the previous top-level block as a unit.
         let a = app.edit_idx(); let i = app.selected;
-        if i > 0 && i < app.scenes[a].items.len() {
-            app.scenes[a].items[i].item.move_up();
-            app.scenes[a].items.swap(i, i - 1);
-            app.selected = i - 1;
+        let n = app.scenes[a].items.len();
+        if i == 0 || i >= n { return; }
+        let order = scene_order(&app, a);
+        push_undo(&mut app, UndoOp::Order { scene: a, order });
+        if app.scenes[a].items[i].parent.is_some() {
+            if app.scenes[a].items[i - 1].parent == app.scenes[a].items[i].parent
+                && !app.scenes[a].items[i - 1].is_group
+            {
+                app.scenes[a].items[i].item.move_up();
+                app.scenes[a].items.swap(i, i - 1);
+                app.selected = i - 1;
+            }
+            return;
+        }
+        let (_s, e) = block_range(&app.scenes[a].items, i);
+        if let Some(p) = (0..i).rev().find(|&j| app.scenes[a].items[j].parent.is_none()) {
+            app.scenes[a].items[p..e].rotate_left(i - p);
+            app.selected = p;
+            resync_zorder(&app, a);
         }
     });
     on!(on_move_down, |app| {
         let a = app.edit_idx(); let i = app.selected;
-        if i + 1 < app.scenes[a].items.len() {
-            app.scenes[a].items[i].item.move_down();
-            app.scenes[a].items.swap(i, i + 1);
-            app.selected = i + 1;
+        let n = app.scenes[a].items.len();
+        if i >= n { return; }
+        let order = scene_order(&app, a);
+        push_undo(&mut app, UndoOp::Order { scene: a, order });
+        if app.scenes[a].items[i].parent.is_some() {
+            if i + 1 < n && app.scenes[a].items[i + 1].parent == app.scenes[a].items[i].parent {
+                app.scenes[a].items[i].item.move_down();
+                app.scenes[a].items.swap(i, i + 1);
+                app.selected = i + 1;
+            }
+            return;
+        }
+        let (_s, e) = block_range(&app.scenes[a].items, i);
+        if e >= n { return; }
+        let (_s2, e2) = block_range(&app.scenes[a].items, e);
+        app.scenes[a].items[i..e2].rotate_left(e - i);
+        app.selected = i + (e2 - e);
+        resync_zorder(&app, a);
+    });
+    // Transform helpers (#26): center on / fit to the canvas.
+    on!(on_align_h, |app| {
+        let (a, s) = (app.edit_idx(), app.selected);
+        let cw = app.canvas_w as f32;
+        if app.scenes.get(a).and_then(|sc| sc.items.get(s)).map(|it| it.locked).unwrap_or(true) { return; }
+        record_transform(&mut app, a, s);
+        let it = &mut app.scenes[a].items[s];
+        it.bx = (cw - it.bw) / 2.0;
+        it.apply_box();
+    });
+    on!(on_align_v, |app| {
+        let (a, s) = (app.edit_idx(), app.selected);
+        let ch = app.canvas_h as f32;
+        if app.scenes.get(a).and_then(|sc| sc.items.get(s)).map(|it| it.locked).unwrap_or(true) { return; }
+        record_transform(&mut app, a, s);
+        let it = &mut app.scenes[a].items[s];
+        it.by = (ch - it.bh) / 2.0;
+        it.apply_box();
+    });
+    on!(on_fit_source, |app| {
+        let (a, s) = (app.edit_idx(), app.selected);
+        let (cw, ch) = (app.canvas_w as f32, app.canvas_h as f32);
+        if app.scenes.get(a).and_then(|sc| sc.items.get(s)).map(|it| it.locked).unwrap_or(true) { return; }
+        record_transform(&mut app, a, s);
+        let it = &mut app.scenes[a].items[s];
+        it.bx = 0.0; it.by = 0.0; it.bw = cw; it.bh = ch;
+        it.apply_box();
+    });
+    on!(on_toggle_interact, |app| {
+        // OBS/Streamlabs-style "Interact" (#20): pop the selected browser out into
+        // its own top-level window rendering the source full-bleed at native size, so
+        // it can be clicked/scrolled/typed freely with no scene crop/transform. No-op
+        // for non-browser sources. Toggling it again (or closing the window) tears down.
+        let a = app.edit_idx(); let s = app.selected;
+        let target = app.scenes[a].items.get(s)
+            .filter(|it| it._source.type_id() == "browser_source")
+            .map(|it| (it._source.as_raw(), it._source.width().max(1), it._source.height().max(1), it.name.clone()));
+        match target {
+            Some((raw, _, _, _)) if app.interacting == Some(raw) => app.clear_interact(),
+            Some((raw, w, h, name)) => {
+                app.clear_interact(); // drop any prior target first
+                let ww = w.min(1600) as i32;
+                let wh = h.min(900) as i32;
+                if let Some(win) = gpu_preview::create_interact_window(&format!("Interact — {name}"), ww, wh) {
+                    let (cw, ch) = win.client_size();
+                    let preview = Preview::new(win.hwnd(), cw, ch);
+                    preview.state().lock().unwrap().single_source = raw;
+                    gpu_preview::set_interact_target(&preview.state(), raw);
+                    framdrop_engine::send_focus_raw(raw, true);
+                    win.show();
+                    app.interact_preview = Some(preview);
+                    app.interact_win = Some(win);
+                    app.interacting = Some(raw);
+                }
+            }
+            None => app.clear_interact(),
         }
     });
     on!(on_add_source, |app, kind: SharedString| {
-        let a = app.edit_idx();
-        let k = kind.as_str();
-        let full = (0.0_f32, 0.0_f32, app.canvas_w as f32, app.canvas_h as f32);
-        if k == "display" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Display Capture {n}");
-            let src = app.engine.create_display_capture(&name);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            item.set_box(full.0, full.1, full.2, full.3);
-            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "window" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Window Capture {n}");
-            let src = app.engine.create_window_capture(&name);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            item.set_box(full.0, full.1, full.2, full.3);
-            let win = src.get_string("window");
-            // Capture the same window's audio automatically and link it for co-delete (#3).
-            let linked = app.add_linked_app_audio(&name, &win);
-            app.scenes[a].items.insert(0, ItemModel { name: name.clone(), item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "game" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Game Capture {n}");
-            let src = app.engine.create_game_capture(&name);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            item.set_box(full.0, full.1, full.2, full.3);
-            let win = src.get_string("window");
-            // Capture the game's audio automatically (#3); for "any fullscreen" the
-            // token is empty, so the audio source starts on default until reassigned.
-            let linked = app.add_linked_app_audio(&name, &win);
-            app.scenes[a].items.insert(0, ItemModel { name: name.clone(), item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "video" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Virtual Camera {n}");
-            let src = app.engine.create_video_capture(&name);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            let (bx, by, bw, bh) = (320.0, 180.0, 640.0, 360.0);
-            item.set_box(bx, by, bw, bh);
-            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "text" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Text {n}");
-            let src = app.engine.create_text_source(&name, "Sample Text");
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            let (bx, by, bw, bh) = (200.0, 120.0, 760.0, 160.0);
-            item.set_box(bx, by, bw, bh);
-            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "browser" {
-            let n = app.scenes[a].items.len() + 1;
-            let name = format!("Browser Source {n}");
-            let src = app.engine.create_browser_source(&name, "https://obsproject.com", 1280, 720);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            item.set_box(full.0, full.1, full.2, full.3);
-            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        } else if k == "media" {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Media", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "mp3", "aac", "m4a", "wav", "ogg"])
-                .pick_file()
-            {
-                let p = path.to_string_lossy().to_string();
-                let n = app.scenes[a].items.len() + 1;
-                let name = format!("Media Source {n}");
-                let src = app.engine.create_media_source(&name, &p);
-                let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-                item.set_box(full.0, full.1, full.2, full.3);
-                app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, _source: src });
-                app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-            }
-        } else if k == "image" {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-                .pick_file()
-            {
-                let p = path.to_string_lossy().to_string();
-                let n = app.scenes[a].items.len() + 1;
-                let name = format!("Image {n}");
-                let src = app.engine.create_image_source(&name, &p);
-                let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-                let (bx, by, bw, bh) = (240.0, 135.0, 800.0, 450.0);
-                item.set_box(bx, by, bw, bh);
-                app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, _source: src });
-                app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-            }
-        } else if k == "color" {
-            let color = PALETTE[(app.color_n as usize) % PALETTE.len()];
-            app.color_n += 1; let name = format!("Color {}", app.color_n);
-            let src = app.engine.create_color_source(&name, color, 480, 320);
-            let item = app.engine.scene_add(&app.scenes[a].scene, &src);
-            let off = (app.color_n as f32) * 40.0;
-            let (bx, by, bw, bh) = (80.0 + off, 80.0 + off, 480.0, 320.0);
-            item.set_box(bx, by, bw, bh);
-            app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, _source: src });
-            app.selected = 0; // new sources go to the TOP of the list = front of z-order (OBS convention)
-        }
-        // video/browser/image: plugins not built yet — inert for now.
+        add_source_kind(&mut app, kind.as_str());
     });
+    // Categorized "Add Source" picker (replaces the old inline dropdown).
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_open_add_source(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            {
+                let mut app = app_rc.borrow_mut();
+                app.add_category = "all".into();
+                app.add_search.clear();
+                app.add_selected = None;
+            }
+            ui.set_add_active_cat("all".into());
+            ui.set_add_search_text("".into());
+            refresh_add_rows(&ui, &app_rc.borrow());
+            ui.set_show_add_source(true);
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_set_add_category(move |cat| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            {
+                let mut app = app_rc.borrow_mut();
+                app.add_category = cat.to_string();
+                app.add_selected = None;
+            }
+            ui.set_add_active_cat(cat);
+            refresh_add_rows(&ui, &app_rc.borrow());
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_set_add_search(move |q| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            {
+                let mut app = app_rc.borrow_mut();
+                app.add_search = q.to_string();
+                app.add_selected = None;
+            }
+            refresh_add_rows(&ui, &app_rc.borrow());
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_select_add(move |idx| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let i = idx as usize;
+            let rows = ui.get_add_rows();
+            if let Some(row) = rows.row_data(i) {
+                let cat = if row.is_scene { "Existing scene".to_string() } else { row.desc.to_string() };
+                app_rc.borrow_mut().add_selected = Some(AddSel {
+                    id: row.id.to_string(), is_scene: row.is_scene,
+                });
+                ui.set_add_selected(idx);
+                ui.set_add_sel_name(row.name);
+                ui.set_add_sel_cat(SharedString::from(cat.as_str()));
+                ui.set_add_can_add(true);
+            }
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_confirm_add(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let sel = app_rc.borrow().add_selected.clone();
+            if let Some(sel) = sel {
+                let mut app = app_rc.borrow_mut();
+                if sel.is_scene {
+                    add_scene_source(&mut app, &sel.id);
+                } else {
+                    add_source_kind(&mut app, &sel.id);
+                }
+            }
+            ui.set_show_add_source(false);
+            refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
 
     {
         // Wired manually (not via `on!`): stopping with confirm enabled opens the
@@ -3444,7 +2081,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut app = app_rc.borrow_mut();
                 let path = format!("{}/framdrop_rec_{}.{}", app.rec_dir, timestamp(), app.rec_format);
                 let cfg = app.enc.clone();
-                match app.engine.start_recording(&path, &cfg) {
+                let mask = app.recording_track_mask();
+                match app.engine.start_recording(&path, &cfg, mask) {
                     Ok(rec) => {
                         app.recording = Some(rec);
                         app.record_start = Some(Instant::now());
@@ -3490,15 +2128,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_show_settings(true);
                     } else {
                         let cfg = app.enc.clone();
-                        match app.engine.start_streaming(&server, &key, &cfg) {
+                        // Primary destination + every enabled extra target (#30): one
+                        // encode, several RTMP outputs.
+                        let mut dests = vec![framdrop_engine::StreamDest {
+                            name: "Primary".into(), server, key,
+                        }];
+                        for t in load_settings().stream_targets.iter()
+                            .filter(|t| t.enabled && !t.key.trim().is_empty() && !t.server.trim().is_empty())
+                        {
+                            dests.push(framdrop_engine::StreamDest {
+                                name: if t.name.trim().is_empty() { t.server.clone() } else { t.name.clone() },
+                                server: t.server.clone(), key: t.key.clone(),
+                            });
+                        }
+                        match app.engine.start_multi_streaming(&dests, &cfg) {
                             Ok(s) => {
+                                // Warn if a secondary destination didn't start.
+                                let failed: Vec<String> = (1..s.names().len())
+                                    .filter(|&i| !s.started(i))
+                                    .map(|i| s.names()[i].clone()).collect();
+                                if !failed.is_empty() {
+                                    show_toast(&ui, &mut app, &format!("Some destinations didn't start: {}", failed.join(", ")), true);
+                                }
                                 app.streaming = Some(s);
                                 app.stream_start = Some(Instant::now());
                                 app.last_stream_bytes = 0;
                                 // Optionally start a recording at the same time.
                                 if app.auto_record && app.recording.is_none() {
                                     let path = format!("{}/framdrop_rec_{}.{}", app.rec_dir, timestamp(), app.rec_format);
-                                    match app.engine.start_recording(&path, &cfg) {
+                                    let mask = app.recording_track_mask();
+                                    match app.engine.start_recording(&path, &cfg, mask) {
                                         Ok(r) => { app.recording = Some(r); app.record_start = Some(Instant::now()); app.last_rec_bytes = 0; }
                                         Err(e) => show_toast(&ui, &mut app, &format!("Recording failed: {e}"), true),
                                     }
@@ -3546,9 +2205,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // --- auto-configuration wizard (#32) ---
+    // Fills the Output settings form with a sensible encoder/bitrate/resolution/fps
+    // for the entered upload speed; the user reviews and clicks Save (the normal
+    // settings-apply path persists + reconfigures).
+    {
+        let uiw = ui.as_weak();
+        ui.on_run_auto_config(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let upload = ui.get_autocfg_upload().trim().parse::<f64>().unwrap_or(10.0).clamp(1.0, 1000.0);
+            let prefer_quality = ui.get_autocfg_quality();
+            let mut s = settings_from_ui(&ui);
+            config::auto_configure(&mut s, upload, prefer_quality);
+            settings_to_ui(&ui, &s);
+        });
+    }
+
+    // --- multistream destinations (#30) ---
+    // Persisted directly to config.json (in %APPDATA%); add/remove/toggle rebuild the
+    // editor model, while the text setters only save (re-setting the model mid-type
+    // would fight the LineEdit's cursor).
+    {
+        let uiw = ui.as_weak();
+        ui.on_add_stream_target(move || {
+            let mut s = load_settings();
+            s.stream_targets.push(SavedStreamTarget {
+                name: String::new(), server: "rtmp://".into(), key: String::new(), enabled: true,
+            });
+            save_settings(&s);
+            if let Some(ui) = uiw.upgrade() { set_stream_targets(&ui); }
+        });
+    }
+    {
+        let uiw = ui.as_weak();
+        ui.on_remove_stream_target(move |i| {
+            let mut s = load_settings();
+            let i = i as usize;
+            if i < s.stream_targets.len() { s.stream_targets.remove(i); save_settings(&s); }
+            if let Some(ui) = uiw.upgrade() { set_stream_targets(&ui); }
+        });
+    }
+    {
+        let uiw = ui.as_weak();
+        ui.on_toggle_stream_target(move |i| {
+            let mut s = load_settings();
+            if let Some(t) = s.stream_targets.get_mut(i as usize) { t.enabled = !t.enabled; save_settings(&s); }
+            if let Some(ui) = uiw.upgrade() { set_stream_targets(&ui); }
+        });
+    }
+    ui.on_set_stream_target_name(move |i, v| {
+        let mut s = load_settings();
+        if let Some(t) = s.stream_targets.get_mut(i as usize) { t.name = v.to_string(); save_settings(&s); }
+    });
+    ui.on_set_stream_target_server(move |i, v| {
+        let mut s = load_settings();
+        if let Some(t) = s.stream_targets.get_mut(i as usize) { t.server = v.to_string(); save_settings(&s); }
+    });
+    ui.on_set_stream_target_key(move |i, v| {
+        let mut s = load_settings();
+        if let Some(t) = s.stream_targets.get_mut(i as usize) { t.key = v.to_string(); save_settings(&s); }
+    });
+
     // --- audio mixer callbacks ---
     on!(on_add_audio, |app, kind: SharedString| {
-        let ch = app.free_audio_channel();
         let (name, src) = match kind.as_str() {
             "mic" => {
                 let n = format!("Mic / Aux {}", app.audio.len() + 1);
@@ -3560,25 +2279,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let s = app.engine.create_app_audio_capture(&n);
                 (n, s)
             }
+            "music" => {
+                // A music/audio file is a media source added to the current scene as an
+                // audio member: it plays while that scene is live and shows in the mixer
+                // with volume/mute. Looping is on by default for music.
+                let path = match rfd::FileDialog::new()
+                    .add_filter("Audio", &["mp3", "aac", "m4a", "wav", "ogg", "flac", "opus", "wma"])
+                    .add_filter("Media", &["mp4", "mkv", "mov", "webm", "m4v"])
+                    .pick_file()
+                {
+                    Some(p) => p.to_string_lossy().to_string(),
+                    None => return, // cancelled
+                };
+                let n = format!("Music {}", app.audio.len() + 1);
+                let s = app.engine.create_media_source(&n, &path);
+                s.set_bool("looping", true);
+                (n, s)
+            }
             _ => {
                 let n = format!("Desktop Audio {}", app.audio.len() + 1);
                 let s = app.engine.create_audio_output_capture(&n);
                 (n, s)
             }
         };
-        app.engine.set_audio_channel(ch, &src);
+        src.set_audio_mixers(1); // track 1 only by default (#31)
         let meter = Volmeter::new(&src);
-        app.audio.push(AudioModel { name, source: src, channel: ch, meter, ptt: false });
+        app.audio.push(AudioModel { name, source: src, embedded: false, meter, ptt: false });
+        // Make the new source a member of the scene being edited so it's heard there.
+        let e = app.edit_idx();
+        let new_idx = app.audio.len() - 1;
+        app.add_audio_member(e, new_idx);
     });
     on!(on_toggle_audio_mute, |app, idx: i32| {
         if let Some(a) = app.audio.get(idx as usize) { a.source.set_muted(!a.source.muted()); }
     });
+    // Add an existing standalone audio source to the scene being edited (per-scene
+    // toggle for a shared source — the "+ <name>" entries in the add-audio menu).
+    on!(on_add_audio_to_scene, |app, idx: i32| {
+        let e = app.edit_idx();
+        app.add_audio_member(e, idx as usize);
+    });
     on!(on_remove_audio, |app, idx: i32| {
         let i = idx as usize;
-        if i < app.audio.len() {
-            let a = app.audio.remove(i);
-            app.engine.clear_audio_channel(a.channel);
-            app.engine.release_source(&a.source);
+        let info = app.audio.get(i).map(|a| (a.embedded, a.source.as_raw()));
+        if let Some((embedded, raw)) = info {
+            if embedded {
+                // Embedded audio is owned by its video scene item; just drop the row.
+                app.audio.remove(i);
+            } else {
+                // Standalone: remove it from the current scene only (per-scene toggle).
+                // If it then belongs to no scene at all, release it entirely.
+                let e = app.edit_idx();
+                app.remove_audio_member(e, raw);
+                if !app.audio_src_in_any_scene(raw) {
+                    let a = app.audio.remove(i);
+                    app.engine.release_source(&a.source);
+                }
+            }
         }
     });
     {
@@ -3596,6 +2353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_nudge_source(move |dx, dy| {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             let mut app = app_rc.borrow_mut();
+            // DIAGNOSTIC: undo drag-staging temporarily disabled (see ui.rs move-ta).
             let a = app.edit_idx(); let s = app.selected;
             if let Some(it) = app.scenes[a].items.get_mut(s) {
                 if it.locked { return; }
@@ -3610,6 +2368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_resize_source(move |dw, dh| {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             let mut app = app_rc.borrow_mut();
+            // DIAGNOSTIC: undo drag-staging temporarily disabled (see ui.rs move-ta).
             let a = app.edit_idx(); let s = app.selected;
             if let Some(it) = app.scenes[a].items.get_mut(s) {
                 if it.locked { return; }
@@ -3617,6 +2376,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 it.apply_box();
                 ui.set_sel_w(it.bw); ui.set_sel_h(it.bh);
             }
+        });
+    }
+
+    {
+        // Canvas drag started (move or resize): stage the selected item's transform
+        // so the move's first step commits one undo entry for the whole drag.
+        let app_rc = app.clone();
+        ui.on_begin_transform(move || {
+            let mut app = app_rc.borrow_mut();
+            let a = app.edit_idx(); let s = app.selected;
+            let snap = match app.scenes.get(a).and_then(|sc| sc.items.get(s)) {
+                Some(it) if !it.locked => Some((it.bx, it.by, it.bw, it.bh, it.item.crop())),
+                _ => None,
+            };
+            app.pending_transform = snap.map(|(bx, by, bw, bh, crop)| {
+                UndoOp::Transform { scene: a, item: s, bx, by, bw, bh, crop }
+            });
         });
     }
 
@@ -3630,6 +2406,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if s >= app.scenes[a].items.len() { return; }
             let src = app.scenes[a].items[s]._source;
             populate_props(&ui, &mut app, src, &fm);
+        });
+    }
+    {
+        // Open the Filters modal directly for the selected source (context menu,
+        // #19/#21/#22). Sets the target + filter list and which filter kinds to
+        // offer (video vs audio), then shows the two-pane Filters overlay.
+        let app_rc = app.clone(); let uiw = ui.as_weak(); let fm = filters_m.clone();
+        ui.on_open_filters(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let mut app = app_rc.borrow_mut();
+            let a = app.edit_idx(); let s = app.selected;
+            if s >= app.scenes[a].items.len() { return; }
+            let src = app.scenes[a].items[s]._source;
+            app.prop_key.clear();
+            app.prop_values.clear();
+            app.prop_target = Some(src);
+            ui.set_filter_has_video(src.has_video());
+            ui.set_filter_has_audio(src.has_audio());
+            set_filters(&mut app, &fm);
+            ui.set_filter_sel(-1);
+            ui.set_show_filter_props(true);
+        });
+    }
+    {
+        // Open the crop modal for the selected source, seeded with its current crop
+        // and the source's base pixel size.
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_open_crop(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let app = app_rc.borrow();
+            let a = app.edit_idx(); let s = app.selected;
+            let it = match app.scenes[a].items.get(s) { Some(it) => it, None => return };
+            let (cl, ct, cr, cb) = it.item.crop();
+            ui.set_crop_src_w(it._source.width().max(1) as i32);
+            ui.set_crop_src_h(it._source.height().max(1) as i32);
+            ui.set_crop_left(SharedString::from(cl.to_string().as_str()));
+            ui.set_crop_top(SharedString::from(ct.to_string().as_str()));
+            ui.set_crop_right(SharedString::from(cr.to_string().as_str()));
+            ui.set_crop_bottom(SharedString::from(cb.to_string().as_str()));
+            ui.set_show_crop(true);
+        });
+    }
+    {
+        // Apply crop: trim the source by the given pixels and shrink the bounds box
+        // by the same proportion (keeping the on-screen scale and top-left anchor) so
+        // it reads as a true trim rather than a stretch into the same box.
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_confirm_crop(move |l, t, r, b| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let p = |s: SharedString| s.to_string().trim().parse::<i32>().unwrap_or(0).max(0);
+            let (mut l, mut t, mut r, mut b) = (p(l), p(t), p(r), p(b));
+            {
+                let mut app = app_rc.borrow_mut();
+                let a = app.edit_idx(); let s = app.selected;
+                let (w, h, old) = match app.scenes[a].items.get(s) {
+                    Some(it) => (it._source.width().max(1) as i32, it._source.height().max(1) as i32, it.item.crop()),
+                    None => return,
+                };
+                record_transform(&mut app, a, s); // one Ctrl+Z reverts crop + box
+                // Keep at least 1px of source visible on each axis.
+                if l + r > w - 1 { r = (w - 1 - l).max(0); l = l.min(w - 1); }
+                if t + b > h - 1 { b = (h - 1 - t).max(0); t = t.min(h - 1); }
+                let it = &mut app.scenes[a].items[s];
+                let scale_x = it.bw / (w - old.0 - old.2).max(1) as f32;
+                let scale_y = it.bh / (h - old.1 - old.3).max(1) as f32;
+                let vis_w = (w - l - r).max(1) as f32;
+                let vis_h = (h - t - b).max(1) as f32;
+                it.bw = vis_w * scale_x;
+                it.bh = vis_h * scale_y;
+                it.item.set_crop(l, t, r, b);
+                it.item.set_box(it.bx, it.by, it.bw, it.bh);
+            }
+            refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+            save_scene_collection(&app_rc.borrow());
         });
     }
     {
@@ -3654,6 +2505,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "noise_gate_filter" => "Noise Gate",
                     "compressor_filter" => "Compressor",
                     "nvidia_audiofx_filter" => "NVIDIA Noise Removal",
+                    "chroma_key_filter" => "Chroma Key",
+                    "color_key_filter" => "Color Key",
+                    "color_filter" => "Color Correction",
+                    "clut_filter" => "Apply LUT",
+                    "sharpness_filter" => "Sharpen",
                     other => other,
                 };
                 src.add_filter(id.as_str(), name);
@@ -3707,15 +2563,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        // Pick a file for a path-typed filter property (kind 4, e.g. a LUT image
+        // for clut_filter). Applies it live and refreshes the editor row.
+        let app_rc = app.clone(); let fpm = filter_props_m.clone();
+        ui.on_pick_filter_path(move |key| {
+            let mut app = app_rc.borrow_mut();
+            let idx = match app.prop_descs.iter().position(|d| d.key == key.as_str()) {
+                Some(i) => i,
+                None => return,
+            };
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("LUT / image", &["cube", "png"])
+                .pick_file()
+            {
+                let p = path.to_string_lossy().to_string();
+                framdrop_engine::set_source_prop_string(app.prop_edit_filter, key.as_str(), &p);
+                app.prop_descs[idx].path_value = p.clone();
+                if let Some(mut row) = fpm.row_data(idx) {
+                    row.value_text = SharedString::from(p.as_str());
+                    fpm.set_row_data(idx, row);
+                }
+                save_scene_collection(&app);
+            }
+        });
+    }
+    {
         let app_rc = app.clone(); let uiw = ui.as_weak();
         ui.on_apply_props(move || {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             let app = app_rc.borrow();
             if let Some(src) = app.prop_target {
                 if src.type_id() == "browser_source" {
-                    src.set_string("url", ui.get_prop_url().as_str());
+                    // Custom CSS applies in every mode (restyles fonts/colors of the
+                    // loaded page or document).
+                    src.set_string("css", ui.get_prop_css().as_str());
+                    match ui.get_prop_browser_mode() {
+                        // Webpage URL.
+                        0 => {
+                            src.set_bool("is_local_file", false);
+                            src.set_string("url", ui.get_prop_url().as_str());
+                        }
+                        // Local File: the path was already set by pick-html-file; just
+                        // ensure local-file mode is on.
+                        1 => src.set_bool("is_local_file", true),
+                        // Custom HTML: persist the editor text to a managed file and
+                        // point the browser at it.
+                        2 => {
+                            let html = ui.get_prop_html().to_string();
+                            if let Some(path) = crate::scenes::write_browser_html(&src.name(), &html) {
+                                src.set_string("local_file", &path);
+                                src.set_bool("is_local_file", true);
+                                ui.set_prop_file(SharedString::from(path.as_str()));
+                            }
+                        }
+                        _ => {}
+                    }
                 } else if src.type_id() == "text_gdiplus" {
                     src.set_string("text", ui.get_prop_text().as_str());
+                    // Font face/size/style. Empty face → keep Arial; size floored at 1
+                    // (a large size renders crisp text that the transform can scale).
+                    let face = ui.get_prop_font_face().to_string();
+                    let face = if face.trim().is_empty() { "Arial".to_string() } else { face };
+                    let size = ui.get_prop_font_size().parse::<i64>().unwrap_or(256).max(1);
+                    let mut flags = 0i64;
+                    if ui.get_prop_font_bold() { flags |= 1; }
+                    if ui.get_prop_font_italic() { flags |= 2; }
+                    src.set_text_font(&face, size, flags);
+                    // Parse "#RRGGBB" (or "RRGGBB") into the 0x00RRGGBB color int.
+                    let raw = ui.get_prop_text_color().to_string();
+                    let hex = raw.trim().trim_start_matches('#');
+                    if let Ok(rgb) = i64::from_str_radix(hex, 16) {
+                        src.set_int("color", rgb & 0xFFFFFF);
+                    }
                 }
             }
             save_scene_collection(&app);
@@ -3796,6 +2715,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app_rc = app.clone(); let uiw = ui.as_weak();
+        ui.on_pick_html_file(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let app = app_rc.borrow();
+            if let Some(src) = app.prop_target {
+                if src.type_id() == "browser_source" {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Web pages", &["html", "htm"])
+                        .pick_file()
+                    {
+                        let p = path.to_string_lossy().to_string();
+                        src.set_string("local_file", &p);
+                        src.set_bool("is_local_file", true);
+                        ui.set_prop_file(SharedString::from(p.as_str()));
+                        save_scene_collection(&app);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
         ui.on_pick_rec_folder(move || {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -3840,6 +2780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         it.item.set_box(it.bx, it.by, it.bw, it.bh);
                                     }
                                 }
+                                app.undo.clear(); // rescaled boxes invalidate recorded transforms
                             }
                             app.canvas_w = bw;
                             app.canvas_h = bh;
@@ -3900,12 +2841,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let app_rc = app.clone();
         let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
         hotkey_timer.start(TimerMode::Repeated, Duration::from_millis(45), move || {
             let events = hotkeys::drain();
             if events.is_empty() {
                 return;
             }
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            // A per-source/audio hotkey toggled state → refresh the panels afterward.
+            let mut topo_changed = false;
             for e in events {
                 use hotkeys::HotEvent::*;
                 match e {
@@ -3917,58 +2861,141 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 a.source.set_muted(want_muted);
                             }
                         }
+                        topo_changed = true;
                     }
-                    // Action hotkeys reuse the existing UI callbacks (which take
-                    // their own app borrow), so no borrow is held while invoking.
-                    ToggleStream => ui.invoke_toggle_stream(),
-                    ToggleRecord => ui.invoke_toggle_record(),
-                    SaveReplay => ui.invoke_save_replay(),
-                    MuteMic => {
-                        let idx = app_rc.try_borrow().ok().and_then(|app| {
-                            app.audio.iter().position(|a| a.source.type_id() == "wasapi_input_capture")
-                        });
-                        if let Some(i) = idx {
-                            ui.invoke_toggle_audio_mute(i as i32);
+                    // A bound action fired: look up what it does and perform it. Global
+                    // actions reuse the UI callbacks (which take their own borrow); the
+                    // per-source/scene ones act on the app directly.
+                    Fire(id) => {
+                        let action = app_rc.try_borrow().ok().and_then(|app| app.hotkey_action(id));
+                        if let Some(action) = action {
+                            use hotkeys::HotAction::*;
+                            match action {
+                                Stream => ui.invoke_toggle_stream(),
+                                Record => ui.invoke_toggle_record(),
+                                Replay => ui.invoke_save_replay(),
+                                Ptt => {} // handled via PttDown/PttUp
+                                SwitchScene(name) => {
+                                    let i = app_rc.try_borrow().ok()
+                                        .and_then(|app| app.scenes.iter().position(|s| s.name == name));
+                                    if let Some(i) = i { ui.invoke_switch_scene(i as i32); }
+                                }
+                                SourceVisible(scene, src) => {
+                                    if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                        app.toggle_source_visible_named(&scene, &src);
+                                    }
+                                    topo_changed = true;
+                                }
+                                AudioMute(name) => {
+                                    if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                        app.toggle_audio_muted_named(&name);
+                                    }
+                                    topo_changed = true;
+                                }
+                            }
                         }
                     }
-                    Scene(i) => {
-                        let n = app_rc.try_borrow().map(|app| app.scenes.len()).unwrap_or(0);
-                        if i < n {
-                            ui.invoke_switch_scene(i as i32);
+                    // Ctrl+Z: pop and apply the most recent reversible edit, then
+                    // refresh the panels + selection overlay and persist. Toasts what
+                    // was undone (or nothing, silently, when the stack is empty).
+                    Undo => {
+                        hotkeys::dbg_log("dispatch: Undo event drained from queue");
+                        // Returns (label, stack_was_non_empty). `None` label with
+                        // empty=true means Ctrl+Z was received but nothing was recorded.
+                        let (label, had_op) = match app_rc.try_borrow_mut() {
+                            Ok(mut app) => {
+                                let had_op = !app.undo.is_empty();
+                                let l = perform_undo(&mut app);
+                                if l.is_some() { app.rebuild_hotkeys(); }
+                                (l, had_op)
+                            }
+                            Err(_) => (None, false),
+                        };
+                        if let Some(label) = label {
+                            if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                show_toast(&ui, &mut app, &format!("Undo: {label}"), false);
+                            }
+                            if let Ok(app) = app_rc.try_borrow() {
+                                refresh(&ui, &sm, &srm, &am, &app);
+                                set_hotkey_rows(&ui, &app);
+                                save_scene_collection(&app);
+                            }
+                        } else if !had_op {
+                            // Ctrl+Z arrived but the stack was empty — tell the user so
+                            // (confirms the shortcut is wired; the op just wasn't recorded).
+                            if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                show_toast(&ui, &mut app, "Nothing to undo", false);
+                            }
                         }
                     }
-                    // A rebind was captured by the hook: refresh the display strings,
-                    // clear listening, and persist the new bindings to config.json.
+                    // A rebind was captured by the hook: apply it to the listening
+                    // action, refresh the rows, clear listening, and persist.
                     Rebound => {
-                        hotkeys_to_ui(&ui);
-                        let mut s = load_settings();
-                        s.hotkeys = hotkeys::config();
-                        save_settings(&s);
+                        if let Some(cap) = hotkeys::take_captured() {
+                            if let Ok(mut app) = app_rc.try_borrow_mut() { app.apply_capture(cap); }
+                        }
+                        if let Ok(app) = app_rc.try_borrow() {
+                            set_hotkey_rows(&ui, &app);
+                            save_hotkeys(&app);
+                        }
+                        ui.set_hk_listening(-1);
                     }
+                }
+            }
+            if topo_changed {
+                if let Ok(app) = app_rc.try_borrow() {
+                    refresh(&ui, &sm, &srm, &am, &app);
+                    save_scene_collection(&app);
                 }
             }
         });
     }
 
-    // Rebind a hotkey action (#12): arm the hook to capture the next key combo.
+    // Rebind a hotkey (#12): arm the hook to capture the next chord (or single key
+    // for push-to-talk) and remember which row is listening.
     {
+        let app_rc = app.clone();
         let uiw = ui.as_weak();
         ui.on_rebind_hotkey(move |id| {
-            hotkeys::set_listening(id as u32);
+            let is_ptt = app_rc.try_borrow().ok()
+                .and_then(|app| app.hotkey_action(id as u32)).map(|a| a.is_ptt()).unwrap_or(false);
+            if let Ok(mut app) = app_rc.try_borrow_mut() { app.listening_hotkey = Some(id as u32); }
+            if is_ptt { hotkeys::listen_key(); } else { hotkeys::listen_combo(); }
             if let Some(ui) = uiw.upgrade() { ui.set_hk_listening(id); }
         });
     }
 
-    // Master enable/disable toggle for global hotkeys (#12). Updates the live
-    // config and persists immediately.
+    // Clear a hotkey's binding (#12).
     {
+        let app_rc = app.clone();
+        let uiw = ui.as_weak();
+        ui.on_clear_hotkey(move |id| {
+            if let Ok(mut app) = app_rc.try_borrow_mut() { app.clear_hotkey(id as u32); }
+            if let (Some(ui), Ok(app)) = (uiw.upgrade(), app_rc.try_borrow()) {
+                set_hotkey_rows(&ui, &app);
+                save_hotkeys(&app);
+            }
+        });
+    }
+
+    // Master enable/disable toggle for hotkeys (#12). Updates the live hook state
+    // and persists immediately.
+    {
+        let app_rc = app.clone();
         ui.on_set_hotkeys_enabled(move |on| {
-            let mut c = hotkeys::config();
-            c.enabled = on;
-            hotkeys::set_config(c);
-            let mut s = load_settings();
-            s.hotkeys = hotkeys::config();
-            save_settings(&s);
+            if let Ok(mut app) = app_rc.try_borrow_mut() {
+                app.hotkeys_enabled = on;
+                app.push_hotkey_binds();
+            }
+            if let Ok(app) = app_rc.try_borrow() { save_hotkeys(&app); }
+        });
+    }
+
+    // Toggle the performance dock (#35). The stats timer fills it while it's open.
+    {
+        let uiw = ui.as_weak();
+        ui.on_toggle_stats(move || {
+            if let Some(ui) = uiw.upgrade() { ui.set_show_stats(!ui.get_show_stats()); }
         });
     }
 
@@ -3999,6 +3026,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let r = app.engine.render_stats();
             ui.set_stat_fps(SharedString::from(format!("{:.2} fps", r.fps).as_str()));
 
+            // Performance dock (#35): only do the system queries while it's open.
+            if ui.get_show_stats() {
+                let sys = app.engine.system_stats(&app.rec_dir);
+                ui.set_st_cpu(SharedString::from(format!("{:.1}%", sys.cpu_percent).as_str()));
+                ui.set_st_mem(SharedString::from(format!("{:.0} MB", sys.memory_bytes as f64 / 1_048_576.0).as_str()));
+                ui.set_st_disk(SharedString::from(
+                    if sys.free_disk_bytes == 0 { "—".to_string() }
+                    else { format!("{:.1} GB", sys.free_disk_bytes as f64 / 1_073_741_824.0) }.as_str(),
+                ));
+                ui.set_st_frametime(SharedString::from(format!("{:.1} ms", r.avg_frame_time_ns as f64 / 1_000_000.0).as_str()));
+                let render_pct = if r.total_frames > 0 { r.lagged_frames as f64 / r.total_frames as f64 * 100.0 } else { 0.0 };
+                let enc_pct = if r.encoded_frames > 0 { r.skipped_frames as f64 / r.encoded_frames as f64 * 100.0 } else { 0.0 };
+                ui.set_st_renderlag(SharedString::from(format!("{} ({:.1}%)", r.lagged_frames, render_pct).as_str()));
+                ui.set_st_enclag(SharedString::from(format!("{} ({:.1}%)", r.skipped_frames, enc_pct).as_str()));
+                ui.set_st_renderlag_warn(render_pct >= 5.0);
+                ui.set_st_enclag_warn(enc_pct >= 5.0);
+            }
+
+            // Keep the pause button's state in sync (and reset it when not recording).
+            ui.set_record_paused(app.recording.as_ref().map(|r| r.is_paused()).unwrap_or(false));
             // Tick the elapsed-time readouts.
             if let Some(t) = app.record_start {
                 ui.set_stat_rec(SharedString::from(fmt_elapsed(t.elapsed()).as_str()));
@@ -4105,6 +3152,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The program pane is editable until studio mode hands editing to the preview pane.
             gpu_preview::set_state_ptr(&state);
             gpu_preview::set_interactive(win.hwnd());
+            // Catch Ctrl+Z via the main window's message proc too, so undo works when
+            // focus is on the Slint UI (e.g. the scene list) rather than the preview.
+            gpu_preview::subclass_main_for_keys(hwnd);
             ui.set_gpu_preview(true);
             // Keep both child windows glued to the layout + sync drags back to the model.
             let geo_timer = Timer::default();
@@ -4119,12 +3169,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 geo_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
                     let ui = match uiw.upgrade() { Some(u) => u, None => return };
                     let mut app = match app_rc.try_borrow_mut() { Ok(a) => a, Err(_) => return };
-                    // Drag committed by the WndProc → persist into the edited scene's model.
+                    // Drag/nudge committed by the WndProc → persist into the edited
+                    // scene's model. When the mouse drag has ended (or it was a discrete
+                    // arrow-key nudge, #26), also flush to disk — guarded by is_dragging
+                    // so a live drag doesn't thrash the file every 33 ms.
+                    // A move/resize/nudge in the GPU preview finished: record one undo
+                    // step (OBS-style) with the pre-gesture box, BEFORE committing the
+                    // new box below. Resolve the item by raw ptr → list index.
+                    if let Some((item, bx, by, bw, bh)) = gpu_preview::take_drag_undo() {
+                        let e = app.edit_idx();
+                        if let Some(idx) = app.scenes[e].items.iter().position(|it| it.item.as_raw() == item) {
+                            let crop = app.scenes[e].items[idx].item.crop();
+                            push_undo(&mut app, UndoOp::Transform { scene: e, item: idx, bx, by, bw, bh, crop });
+                        }
+                    }
                     if let Some((item, x, y, w, h)) = gpu_preview::take_drag_commit() {
                         let e = app.edit_idx();
                         if let Some(it) = app.scenes[e].items.iter_mut().find(|it| it.item.as_raw() == item) {
                             it.bx = x; it.by = y; it.bw = w; it.bh = h;
                         }
+                        if !gpu_preview::is_dragging() {
+                            save_scene_collection(&app);
+                        }
+                    }
+                    // A finished interactive-crop drag (#18): the trim lives on the obs
+                    // item (read live at save time), so just flush to disk.
+                    if gpu_preview::take_crop_committed() {
+                        save_scene_collection(&app);
+                    }
+                    // The Interact pop-out window (#20) was closed by the user → tear down.
+                    if gpu_preview::interact_close_requested() {
+                        app.clear_interact();
                     }
                     let sf = ui.window().scale_factor();
                     let studio = app.studio_mode;
@@ -4239,6 +3314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // still alive, then tear down the preview + outputs + the frame tap (all
         // before the engine drops and calls obs_shutdown).
         save_scene_collection(&a);
+        a.clear_interact(); // stop forwarding input before sources are destroyed
         a.set_preview_showing(None); // balance the studio preview showing ref before teardown
         a.preview_timer.take();
         a.preview.take(); a.preview_win.take();
@@ -4246,6 +3322,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         a.streaming.take(); a.recording.take(); a.tap.take();
     }
     Ok(())
+}
+
+/// Persist the current hotkey bindings (master enable + the bound chords) to
+/// config.json. Only actions that actually have a key are stored.
+fn save_hotkeys(app: &App) {
+    let mut s = load_settings();
+    s.hotkeys_enabled = app.hotkeys_enabled;
+    s.hotkey_binds = app.hotkeys.iter()
+        .filter_map(|h| h.combo.map(|c| hotkeys::SavedHotkey { key: h.action.key(), combo: c }))
+        .collect();
+    save_settings(&s);
 }
 
 /// The Slint window's native HWND, for parenting the GPU preview child window.

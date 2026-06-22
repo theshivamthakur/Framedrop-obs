@@ -46,6 +46,14 @@ fn main() {
         // Keep the surface focused; expand as later milestones need more.
         .allowlist_function("obs_.*")
         .allowlist_function("gs_.*")
+        // Stats dock (#35): per-process CPU/memory + free-disk helpers (util/platform.h)
+        // and the video pipeline's frame/skip counters (media-io/video-io.h).
+        .allowlist_function("os_cpu_usage_info_.*")
+        .allowlist_function("os_get_proc_resident_size")
+        .allowlist_function("os_get_free_disk_space")
+        .allowlist_function("video_output_get_total_frames")
+        .allowlist_function("video_output_get_skipped_frames")
+        .allowlist_type("os_cpu_usage_info")
         .allowlist_function("bnum_allocs") // libobs memory-leak counter
         // Proc-handler + calldata: needed to invoke an output's "save" procedure
         // (replay buffer) — these live in callback/proc.h, not the obs_ prefix.

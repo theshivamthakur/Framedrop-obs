@@ -9,6 +9,53 @@ capture, webcam, browser, image), studio mode with transitions, local recording
 > Not affiliated with or endorsed by the OBS Project. "OBS" is a trademark of its
 > owners; this project merely uses the GPL-licensed `libobs` library.
 
+## Performance
+
+Framedrop Studio is a single native process. Streamlabs Desktop is an Electron UI
+(~9 processes) driving a separate `obs64` backend plus helpers (~13 processes
+total). Measured **while recording the same scene** on a Windows desktop (28
+logical CPUs), summing every process belonging to each app:
+
+| Metric | Framedrop Studio | Streamlabs | Difference |
+|---|---|---|---|
+| Processes | **1** | 13 | — |
+| CPU (avg) | **0.8 %** | 2.7 % | 3.4× less |
+| RAM (working set) | **545 MB** | 3,403 MB | 6.2× less |
+| Private memory | **966 MB** | 3,974 MB | 4.1× less |
+| GPU (avg) | 49.9 % | **22 %** | 2.3× **more** |
+| GPU memory | 337 MB | 342 MB | ~tie |
+| Threads | **94** | 502 | 5.3× fewer |
+| Handles | **1,373** | 9,303 | 6.8× fewer |
+
+Framedrop uses dramatically less CPU and memory and far fewer OS handles/threads.
+The one place it currently uses **more** is GPU: its live preview renders
+continuously and isn't yet throttled, so GPU utilization runs higher than
+Streamlabs' — an optimization still in progress. `GPU %` sums all GPU engines
+(3D + encode + copy…), so it can momentarily exceed 100 % when several engines are
+busy.
+
+Numbers depend on hardware, scene, and **encoder** — for a fair comparison both
+apps must record with the same encoder (e.g. both NVENC, or both x264). Reproduce
+the whole thing yourself:
+
+```powershell
+# 1. Start Framedrop Studio recording, let it settle ~10s, then:
+scripts\bench-resources.ps1 -Label FramDrop -ProcessName framdrop -Activity recording -Duration 120
+
+# 2. Close it, start Streamlabs recording with the SAME settings (all its
+#    processes are summed - UI shell + obs64 backend + helpers):
+scripts\bench-resources.ps1 -Label Streamlabs `
+  -ProcessName "Streamlabs OBS,obs64,obs-browser-page,obs-ffmpeg-mux" -Activity recording -Duration 120
+
+# 3. Build the comparison table from every run in .\bench:
+scripts\bench-resources.ps1 -Compare
+```
+
+The script samples CPU/RAM/GPU/threads/handles, writes a per-run CSV and a
+`bench/comparison.md` table. Measure each app separately (never both at once -
+two encoders fighting for the GPU skews both) under identical settings. See
+[scripts/bench-resources.ps1](scripts/bench-resources.ps1) for all options.
+
 ## Building
 
 Framedrop Studio links a locally-built `libobs`. The OBS source and its prebuilt

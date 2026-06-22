@@ -13,7 +13,7 @@
 //!   the [`Engine`] owns their lifetime. Do not use a handle after shutdown.
 //! - A [`FrameTap`] must be dropped (callback removed) BEFORE the engine shuts down.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -35,6 +35,13 @@ impl Source {
     /// The source's display name.
     pub fn name(&self) -> String {
         unsafe { cstr_ptr_to_string(obs::obs_source_get_name(self.0)) }
+    }
+
+    /// Rename the source (its registered libobs name). For a scene, this renames the
+    /// scene; nested-scene references resolve by name on load, so the app keeps any
+    /// such references in sync.
+    pub fn set_name(&self, name: &str) {
+        unsafe { obs::obs_source_set_name(self.0, cstr(name).as_ptr()) }
     }
 
     /// The source's type id (e.g. "browser_source", "dshow_input").
@@ -88,6 +95,68 @@ impl Source {
         }
     }
 
+    /// Read an integer setting from the source.
+    pub fn get_int(&self, key: &str) -> i64 {
+        unsafe {
+            let data = obs::obs_source_get_settings(self.0);
+            if data.is_null() {
+                return 0;
+            }
+            let v = obs::obs_data_get_int(data, cstr(key).as_ptr());
+            obs::obs_data_release(data);
+            v
+        }
+    }
+
+    /// Update a single integer setting on the source.
+    pub fn set_int(&self, key: &str, value: i64) {
+        unsafe {
+            let settings = obs::obs_data_create();
+            obs::obs_data_set_int(settings, cstr(key).as_ptr(), value);
+            obs::obs_source_update(self.0, settings);
+            obs::obs_data_release(settings);
+        }
+    }
+
+    /// Read a text source's nested `font` object as (face, size, flags). Flags are
+    /// the GDI+ bitmask: 1 = bold, 2 = italic, 4 = underline, 8 = strikeout.
+    pub fn text_font(&self) -> (String, i64, i64) {
+        unsafe {
+            let data = obs::obs_source_get_settings(self.0);
+            if data.is_null() {
+                return (String::new(), 0, 0);
+            }
+            let font = obs::obs_data_get_obj(data, cstr("font").as_ptr());
+            let out = if font.is_null() {
+                (String::new(), 0, 0)
+            } else {
+                let face = cstr_ptr_to_string(obs::obs_data_get_string(font, cstr("face").as_ptr()));
+                let size = obs::obs_data_get_int(font, cstr("size").as_ptr());
+                let flags = obs::obs_data_get_int(font, cstr("flags").as_ptr());
+                obs::obs_data_release(font);
+                (face, size, flags)
+            };
+            obs::obs_data_release(data);
+            out
+        }
+    }
+
+    /// Update a text source's nested `font` object (face, size, flags). See
+    /// [`text_font`] for the flags bitmask.
+    pub fn set_text_font(&self, face: &str, size: i64, flags: i64) {
+        unsafe {
+            let font = obs::obs_data_create();
+            obs::obs_data_set_string(font, cstr("face").as_ptr(), cstr(face).as_ptr());
+            obs::obs_data_set_int(font, cstr("size").as_ptr(), size);
+            obs::obs_data_set_int(font, cstr("flags").as_ptr(), flags);
+            let settings = obs::obs_data_create();
+            obs::obs_data_set_obj(settings, cstr("font").as_ptr(), font);
+            obs::obs_source_update(self.0, settings);
+            obs::obs_data_release(settings);
+            obs::obs_data_release(font);
+        }
+    }
+
     /// Audio monitoring type: 0 = none, 1 = monitor only, 2 = monitor + output.
     /// "Monitor" routes the source to the local monitoring device so you can
     /// hear it in-app; "+ output" also keeps it in the stream/recording mix.
@@ -121,9 +190,29 @@ impl Source {
         unsafe { obs::obs_source_get_sync_offset(self.0) / 1_000_000 }
     }
 
+    /// Set the recording-track bitmask (#31): bit `t` routes this source's audio
+    /// onto mixer/track `t` (bit 0 = track 1). Mixer 0 is also the stream mix.
+    pub fn set_audio_mixers(&self, mask: u32) {
+        unsafe { obs::obs_source_set_audio_mixers(self.0, mask) };
+    }
+    /// Current recording-track bitmask.
+    pub fn audio_mixers(&self) -> u32 {
+        unsafe { obs::obs_source_get_audio_mixers(self.0) }
+    }
+
     /// Raw obs_source pointer (for routing onto a transition, etc.).
     pub fn as_raw(&self) -> usize {
         self.0 as usize
+    }
+
+    /// The source's natural render size in pixels (e.g. a browser source's
+    /// `width`/`height`). Used to map preview clicks to source-local coordinates
+    /// for interaction forwarding.
+    pub fn width(&self) -> u32 {
+        unsafe { obs::obs_source_get_width(self.0) }
+    }
+    pub fn height(&self) -> u32 {
+        unsafe { obs::obs_source_get_height(self.0) }
     }
 
     /// Linear volume multiplier (1.0 = 0 dB).
@@ -138,6 +227,16 @@ impl Source {
     }
     pub fn muted(&self) -> bool {
         unsafe { obs::obs_source_muted(self.0) }
+    }
+
+    /// Whether this source produces video / audio (from its output flags). Drives
+    /// which filter kinds the UI offers (video filters like chroma key vs audio
+    /// filters like noise suppression).
+    pub fn has_video(&self) -> bool {
+        unsafe { obs::obs_source_get_output_flags(self.0) & obs::OBS_SOURCE_VIDEO != 0 }
+    }
+    pub fn has_audio(&self) -> bool {
+        unsafe { obs::obs_source_get_output_flags(self.0) & obs::OBS_SOURCE_AUDIO != 0 }
     }
 
     /// Add a filter (by type id) to this source.
@@ -290,7 +389,7 @@ pub struct FilterSnapshot {
 pub struct PropDesc {
     pub key: String,
     pub label: String,
-    /// 0 = float, 1 = int, 2 = bool, 3 = list
+    /// 0 = float, 1 = int, 2 = bool, 3 = list, 4 = file path
     pub kind: u8,
     pub value: f64, // float/int value; bool 0/1; list = selected index
     pub min: f64,
@@ -299,6 +398,10 @@ pub struct PropDesc {
     pub options: Vec<String>,
     /// Unit suffix shown after the value (e.g. " dB", " ms"), if any.
     pub suffix: String,
+    /// Current value for a path property (kind 4); also the file-dialog filter
+    /// glob (e.g. "*.cube *.png") in `path_filter`.
+    pub path_value: String,
+    pub path_filter: String,
     int_values: Vec<i64>,
     string_values: Vec<String>,
     is_string_list: bool,
@@ -340,6 +443,8 @@ pub fn source_properties(ptr: usize) -> Vec<PropDesc> {
                 step: 1.0,
                 options: Vec::new(),
                 suffix: String::new(),
+                path_value: String::new(),
+                path_filter: String::new(),
                 int_values: Vec::new(),
                 string_values: Vec::new(),
                 is_string_list: false,
@@ -388,6 +493,10 @@ pub fn source_properties(ptr: usize) -> Vec<PropDesc> {
                         d.string_values.push(v);
                     }
                 }
+            } else if ptype == obs::obs_property_type_OBS_PROPERTY_PATH {
+                d.kind = 4;
+                d.path_value = cstr_ptr_to_string(obs::obs_data_get_string(settings, kc.as_ptr()));
+                d.path_filter = cstr_ptr_to_string(obs::obs_property_path_filter(p));
             }
             if d.kind != 255 {
                 out.push(d);
@@ -426,6 +535,23 @@ pub fn set_source_prop(ptr: usize, desc: &PropDesc, value: f64) {
             }
             _ => {}
         }
+        obs::obs_source_update(src, settings);
+        obs::obs_data_release(settings);
+    }
+}
+
+/// Apply a string value to a property (used for path properties, kind 4 — e.g.
+/// the LUT file of `clut_filter`).
+pub fn set_source_prop_string(ptr: usize, key: &str, value: &str) {
+    if ptr == 0 {
+        return;
+    }
+    let src = ptr as *mut obs::obs_source_t;
+    let key = cstr(key);
+    let val = cstr(value);
+    unsafe {
+        let settings = obs::obs_data_create();
+        obs::obs_data_set_string(settings, key.as_ptr(), val.as_ptr());
         obs::obs_source_update(src, settings);
         obs::obs_data_release(settings);
     }
@@ -475,6 +601,15 @@ impl Scene {
     pub fn dec_showing(&self) {
         unsafe { obs::obs_source_dec_showing(self.source) }
     }
+
+    /// View this scene as a plain [`Source`] so it can be nested inside another
+    /// scene via [`Engine::scene_add`] (a "scene source", like OBS's add-existing-
+    /// scene). The returned handle aliases the scene's own source pointer — the
+    /// scene still owns its lifetime, so the nested scene item must be detached with
+    /// `SceneItem::remove` only (never `release_source`, which would destroy it).
+    pub fn as_source(&self) -> Source {
+        Source(self.source)
+    }
 }
 
 /// A placed item (a source inside a scene), positionable/transformable.
@@ -510,6 +645,22 @@ impl SceneItem {
             obs::obs_sceneitem_set_bounds(self.0, bounds.as_ptr() as *const obs::vec2);
             obs::obs_sceneitem_set_pos(self.0, pos.as_ptr() as *const obs::vec2);
         }
+    }
+
+    /// Crop the item's source by `l`/`t`/`r`/`b` pixels (in the source's own
+    /// resolution), trimming edges before the bounds box is applied (OBS's crop).
+    pub fn set_crop(&self, l: i32, t: i32, r: i32, b: i32) {
+        let crop = obs::obs_sceneitem_crop {
+            left: l.max(0), top: t.max(0), right: r.max(0), bottom: b.max(0),
+        };
+        unsafe { obs::obs_sceneitem_set_crop(self.0, &crop) };
+    }
+
+    /// Current crop (left, top, right, bottom) in source pixels.
+    pub fn crop(&self) -> (i32, i32, i32, i32) {
+        let mut c = obs::obs_sceneitem_crop::default();
+        unsafe { obs::obs_sceneitem_get_crop(self.0, &mut c) };
+        (c.left, c.top, c.right, c.bottom)
     }
 
     /// Show/hide the item in its scene.
@@ -591,6 +742,10 @@ pub struct EncoderConfig {
     pub keyint_sec: i64,
     /// "performance", "balanced", "quality", or "max" (translated per encoder).
     pub preset: String,
+    /// H.264 profile: "baseline", "main", "high", or "" for the encoder default.
+    pub profile: String,
+    /// Number of B-frames (0..=4); negative leaves the encoder default.
+    pub bframes: i64,
 }
 
 impl Default for EncoderConfig {
@@ -603,25 +758,67 @@ impl Default for EncoderConfig {
             cq_level: 23,
             keyint_sec: 2,
             preset: "quality".into(),
+            profile: "high".into(),
+            bframes: 2,
         }
     }
 }
 
 impl EncoderConfig {
-    /// Video encoder type ids to try, in preference order.
-    fn encoder_ids(&self) -> &'static [&'static str] {
+    /// Video encoder type ids to try, in preference order. `"auto"` walks the
+    /// common hardware encoders before falling back to x264; an explicit id is
+    /// tried first with x264 as a last-resort fallback so a bad pick still streams.
+    fn encoder_ids(&self) -> Vec<&str> {
         match self.encoder.as_str() {
-            "nvenc" => &["obs_nvenc_h264_tex"],
-            "x264" => &["obs_x264"],
-            _ => &["obs_nvenc_h264_tex", "obs_x264"],
+            "auto" | "" => vec!["obs_nvenc_h264_tex", "h264_texture_amf", "obs_qsv11_v2", "obs_qsv11", "obs_x264"],
+            id => vec![id, "obs_x264"],
         }
     }
+}
+
+/// Enumerate the H.264 video encoders this libobs build offers (id, display name),
+/// skipping deprecated/internal ones. Used to populate the Output settings encoder
+/// picker (#29); the engine must be running. RTMP/YouTube want H.264, so other
+/// codecs (HEVC/AV1) are filtered out here.
+pub fn available_video_encoders() -> Vec<(String, String)> {
+    const CAP_DEPRECATED_OR_INTERNAL: u32 = (1 << 0) | (1 << 3);
+    let mut out = Vec::new();
+    unsafe {
+        let mut idx = 0usize;
+        let mut id: *const std::os::raw::c_char = std::ptr::null();
+        while obs::obs_enum_encoder_types(idx, &mut id) {
+            idx += 1;
+            if id.is_null() {
+                continue;
+            }
+            if obs::obs_get_encoder_type(id) != obs::obs_encoder_type_OBS_ENCODER_VIDEO {
+                continue;
+            }
+            if obs::obs_get_encoder_caps(id) & CAP_DEPRECATED_OR_INTERNAL != 0 {
+                continue;
+            }
+            let codec = cstr_ptr_to_string(obs::obs_get_encoder_codec(id));
+            if codec != "h264" {
+                continue;
+            }
+            let id_s = cstr_ptr_to_string(id);
+            if id_s.is_empty() {
+                continue;
+            }
+            let label = cstr_ptr_to_string(obs::obs_encoder_get_display_name(id));
+            out.push((id_s.clone(), if label.is_empty() { id_s } else { label }));
+        }
+    }
+    out
 }
 
 /// The libobs engine. One instance at a time; tears down on drop.
 pub struct Engine {
     tracked: RefCell<Vec<*mut obs::obs_source_t>>,
     shut: bool,
+    /// Persistent CPU-usage sampler for the stats dock (#35). `os_cpu_usage_info`
+    /// measures the delta between successive queries, so it must live across ticks.
+    cpu_info: Cell<*mut obs::os_cpu_usage_info>,
 }
 
 impl Engine {
@@ -667,7 +864,9 @@ impl Engine {
             obs::obs_load_all_modules();
             obs::obs_post_load_modules();
         }
-        Ok(Engine { tracked: RefCell::new(Vec::new()), shut: false })
+        // Start the CPU-usage sampler now so the first stats tick has a baseline (#35).
+        let cpu_info = unsafe { obs::os_cpu_usage_info_start() };
+        Ok(Engine { tracked: RefCell::new(Vec::new()), shut: false, cpu_info: Cell::new(cpu_info) })
     }
 
     /// Create an empty scene.
@@ -750,8 +949,13 @@ impl Engine {
     /// Create a video-capture (webcam) source, auto-selecting the first device.
     ///
     /// `dshow_input` shows nothing until `video_device_id` is set, so we create
-    /// the source, enumerate its device-list property, pick the first real entry,
-    /// and update the source with it.
+    /// the source, enumerate its device-list property, pick a default device, and
+    /// update the source with it.
+    ///
+    /// Device preference for a *new* source: if a device whose name contains
+    /// "framedrop" is present (our companion virtual camera), default to it;
+    /// otherwise fall back to the first real entry. This only affects newly added
+    /// sources — restored sources keep the user's saved `video_device_id`.
     pub fn create_video_capture(&self, name: &str) -> Source {
         unsafe {
             let src = obs::obs_source_create(
@@ -761,26 +965,33 @@ impl Engine {
                 std::ptr::null_mut(),
             );
 
-            // Find the first device id from the source's "video_device_id" list.
-            let mut chosen: Option<String> = None;
+            // Enumerate the device list, preferring a "framedrop" device by label,
+            // else the first non-empty entry.
+            let mut first: Option<String> = None;
+            let mut framedrop: Option<String> = None;
             let props = obs::obs_source_properties(src);
             if !props.is_null() {
                 let prop = obs::obs_properties_get(props, cstr("video_device_id").as_ptr());
                 if !prop.is_null() {
                     let count = obs::obs_property_list_item_count(prop);
                     for i in 0..count {
-                        let v = obs::obs_property_list_item_string(prop, i);
-                        if !v.is_null() {
-                            let s = std::ffi::CStr::from_ptr(v).to_string_lossy().into_owned();
-                            if !s.is_empty() {
-                                chosen = Some(s);
-                                break;
-                            }
+                        let value = cstr_ptr_to_string(obs::obs_property_list_item_string(prop, i));
+                        if value.is_empty() {
+                            continue;
+                        }
+                        let label = cstr_ptr_to_string(obs::obs_property_list_item_name(prop, i));
+                        if first.is_none() {
+                            first = Some(value.clone());
+                        }
+                        if framedrop.is_none() && label.to_lowercase().contains("framedrop") {
+                            framedrop = Some(value);
+                            break;
                         }
                     }
                 }
                 obs::obs_properties_destroy(props);
             }
+            let chosen = framedrop.or(first);
 
             if let Some(dev) = chosen {
                 let settings = obs::obs_data_create();
@@ -840,6 +1051,11 @@ impl Engine {
                 cstr("any_fullscreen").as_ptr(),
             );
             obs::obs_data_set_bool(settings, cstr("capture_cursor").as_ptr(), true);
+            // Capture the hooked game's audio through the source itself. OBS aligns
+            // it to the captured video frames, so this audio stays in sync with the
+            // game's picture automatically (the separate process-loopback source we
+            // used before drifted because game_capture's GPU path delays the video).
+            obs::obs_data_set_bool(settings, cstr("capture_audio").as_ptr(), true);
             let src = obs::obs_source_create(
                 cstr("game_capture").as_ptr(),
                 cstr(name).as_ptr(),
@@ -864,6 +1080,10 @@ impl Engine {
             let settings = obs::obs_data_create();
             obs::obs_data_set_int(settings, cstr("method").as_ptr(), 2); // METHOD_WGC
             obs::obs_data_set_bool(settings, cstr("cursor").as_ptr(), true);
+            // Capture the window's audio through the source itself (WGC, like
+            // game_capture), so it's mixed via the scene and follows the captured
+            // window / scene visibility instead of a standalone loopback source.
+            obs::obs_data_set_bool(settings, cstr("capture_audio").as_ptr(), true);
             let src = obs::obs_source_create(
                 cstr("window_capture").as_ptr(),
                 cstr(name).as_ptr(),
@@ -907,11 +1127,19 @@ impl Engine {
     ///
     /// For overlays — "be right back", labels, now-playing. The text content is a
     /// plain `text` string setting, so `Source::get_string`/`set_string` edit it
-    /// directly. Font/colour stay at libobs defaults.
+    /// directly. The `text_gdiplus` source's own default font size is only 36px, so
+    /// scaling the source box up rasterizes a tiny bitmap and looks pixelated; we
+    /// render at 256px (matching OBS's `_v2` default) so the glyph texture has enough
+    /// resolution to scale crisply. Face/colour stay at libobs defaults otherwise.
     pub fn create_text_source(&self, name: &str, text: &str) -> Source {
         unsafe {
             let settings = obs::obs_data_create();
             obs::obs_data_set_string(settings, cstr("text").as_ptr(), cstr(text).as_ptr());
+            let font = obs::obs_data_create();
+            obs::obs_data_set_string(font, cstr("face").as_ptr(), cstr("Arial").as_ptr());
+            obs::obs_data_set_int(font, cstr("size").as_ptr(), 256);
+            obs::obs_data_set_obj(settings, cstr("font").as_ptr(), font);
+            obs::obs_data_release(font);
             let src = obs::obs_source_create(
                 cstr("text_gdiplus").as_ptr(),
                 cstr(name).as_ptr(),
@@ -954,6 +1182,40 @@ impl Engine {
             obs::obs_data_set_string(settings, cstr("file").as_ptr(), cstr(path).as_ptr());
             let src = obs::obs_source_create(
                 cstr("image_source").as_ptr(),
+                cstr(name).as_ptr(),
+                settings,
+                std::ptr::null_mut(),
+            );
+            obs::obs_data_release(settings);
+            self.tracked.borrow_mut().push(src);
+            Source(src)
+        }
+    }
+
+    /// Create an image-slideshow source cycling through `files` (image paths).
+    ///
+    /// Useful for sponsor/overlay rotations. `obs_source_create("slideshow", …)`
+    /// resolves to the latest registered version (the `slideshow_v2` / mk2
+    /// implementation in this build); its `files` setting is an array of objects
+    /// each keyed `value` = path. `slide_time` is ms-per-slide and it loops by
+    /// default. The set persists/restores through `settings_json` like any source.
+    pub fn create_slideshow_source(&self, name: &str, files: &[String]) -> Source {
+        unsafe {
+            let settings = obs::obs_data_create();
+            let arr = obs::obs_data_array_create();
+            for f in files {
+                let item = obs::obs_data_create();
+                obs::obs_data_set_string(item, cstr("value").as_ptr(), cstr(f).as_ptr());
+                obs::obs_data_array_push_back(arr, item);
+                obs::obs_data_release(item);
+            }
+            obs::obs_data_set_array(settings, cstr("files").as_ptr(), arr);
+            obs::obs_data_array_release(arr);
+            obs::obs_data_set_int(settings, cstr("slide_time").as_ptr(), 8000);
+            obs::obs_data_set_string(settings, cstr("transition").as_ptr(), cstr("fade").as_ptr());
+            obs::obs_data_set_bool(settings, cstr("loop").as_ptr(), true);
+            let src = obs::obs_source_create(
+                cstr("slideshow").as_ptr(),
                 cstr(name).as_ptr(),
                 settings,
                 std::ptr::null_mut(),
@@ -1071,10 +1333,46 @@ impl Engine {
     /// engine is up; drives the live FPS / "render lag" readouts in the status bar.
     pub fn render_stats(&self) -> RenderStats {
         unsafe {
+            // Encoding lag (frames the video pipeline had to skip because the encoder
+            // couldn't keep up) comes from the core video output, not the renderer.
+            let video = obs::obs_get_video();
+            let (enc_total, enc_skipped) = if video.is_null() {
+                (0, 0)
+            } else {
+                (
+                    obs::video_output_get_total_frames(video),
+                    obs::video_output_get_skipped_frames(video),
+                )
+            };
             RenderStats {
                 fps: obs::obs_get_active_fps(),
+                avg_frame_time_ns: obs::obs_get_average_frame_time_ns(),
                 total_frames: obs::obs_get_total_frames(),
                 lagged_frames: obs::obs_get_lagged_frames(),
+                encoded_frames: enc_total,
+                skipped_frames: enc_skipped,
+            }
+        }
+    }
+
+    /// Process-wide system stats for the dock (#35): CPU% for this process, its
+    /// resident memory, and free disk space on the volume holding `disk_path`
+    /// (the recording directory). CPU% is the delta since the previous query, so
+    /// it self-calibrates after the first tick.
+    pub fn system_stats(&self, disk_path: &str) -> SystemStats {
+        unsafe {
+            let cpu = self.cpu_info.get();
+            let cpu_percent = if cpu.is_null() { 0.0 } else { obs::os_cpu_usage_info_query(cpu) };
+            // os_get_free_disk_space returns -1 on error; clamp to 0.
+            let free_disk = if disk_path.is_empty() {
+                0
+            } else {
+                obs::os_get_free_disk_space(cstr(disk_path).as_ptr()).max(0)
+            };
+            SystemStats {
+                cpu_percent,
+                memory_bytes: obs::os_get_proc_resident_size() as u64,
+                free_disk_bytes: free_disk as u64,
             }
         }
     }
@@ -1151,9 +1449,18 @@ impl Engine {
     /// Tries hardware NVENC first, then falls back to software x264 if NVENC
     /// can't start (no GPU support / driver). Audio is AAC; container is the
     /// ffmpeg muxer inferred from the file extension.
-    pub fn start_recording(&self, path: &str, cfg: &EncoderConfig) -> Result<Recorder, String> {
+    /// Start recording to `path`. `track_mask` is a 6-bit set of recording audio
+    /// tracks to write (bit 0 = track 1; always forced on so the file is never
+    /// silent): each set bit gets its own AAC encoder bound to the matching audio
+    /// mixer, so a source routed to several mixers lands on several VOD tracks (#31).
+    pub fn start_recording(
+        &self,
+        path: &str,
+        cfg: &EncoderConfig,
+        track_mask: u8,
+    ) -> Result<Recorder, String> {
         unsafe {
-            let aenc = make_audio_encoder(cfg.audio_kbps);
+            let mask = track_mask | 1; // track 1 always present
 
             // Output: ffmpeg muxer to the given file path.
             let osettings = obs::obs_data_create();
@@ -1165,20 +1472,31 @@ impl Engine {
                 std::ptr::null_mut(),
             );
             obs::obs_data_release(osettings);
-            obs::obs_output_set_audio_encoder(output, aenc, 0);
+
+            // One AAC encoder per active track, bound to its mixer, attached to the
+            // matching output track slot (compacted in order).
+            let mut aencs: Vec<*mut obs::obs_encoder_t> = Vec::new();
+            for t in 0..6usize {
+                if mask & (1 << t) == 0 {
+                    continue;
+                }
+                let a = make_audio_encoder(cfg.audio_kbps, t);
+                obs::obs_output_set_audio_encoder(output, a, aencs.len());
+                aencs.push(a);
+            }
 
             // Try encoders in preference order; start succeeds with the first usable one.
-            let mut used = "";
+            let mut used = String::new();
             let mut venc: *mut obs::obs_encoder_t = std::ptr::null_mut();
             let mut last_err = String::new();
-            for &id in cfg.encoder_ids() {
+            for id in cfg.encoder_ids() {
                 let e = make_video_encoder(id, cfg);
                 if e.is_null() {
                     continue;
                 }
                 obs::obs_output_set_video_encoder(output, e);
                 if obs::obs_output_start(output) {
-                    used = id;
+                    used = id.to_string();
                     venc = e;
                     break;
                 }
@@ -1191,11 +1509,11 @@ impl Engine {
 
             if venc.is_null() {
                 obs::obs_output_release(output);
-                obs::obs_encoder_release(aenc);
+                for &a in &aencs { obs::obs_encoder_release(a); }
                 return Err(format!("could not start recording: {last_err}"));
             }
 
-            Ok(Recorder { output, venc, aenc, encoder: used })
+            Ok(Recorder { output, venc, aencs, encoder: used })
         }
     }
 
@@ -1204,64 +1522,81 @@ impl Engine {
     /// `server` is the RTMP ingest URL (e.g. "rtmp://a.rtmp.youtube.com/live2")
     /// and `key` is the stream key. Same encoder strategy as recording
     /// (NVENC → x264), AAC audio, via the `rtmp_output` + an `rtmp_custom` service.
-    pub fn start_streaming(&self, server: &str, key: &str, cfg: &EncoderConfig) -> Result<Streamer, String> {
+    /// Start streaming to one OR MORE RTMP destinations simultaneously (#30).
+    ///
+    /// A single video + audio encoder is created and **shared** across every
+    /// destination's `rtmp_output` (libobs distributes the encoded packets to all
+    /// attached outputs — the same mechanism that lets recording reuse the stream
+    /// encoder), so the program is encoded once regardless of destination count.
+    /// `dests[0]` is the primary: a working video encoder is found by trying the
+    /// configured ids against it; the rest reuse that encoder. A secondary that
+    /// fails to start is kept (inactive, `ok=false`) so the others stream on.
+    pub fn start_multi_streaming(
+        &self,
+        dests: &[StreamDest],
+        cfg: &EncoderConfig,
+    ) -> Result<MultiStreamer, String> {
+        if dests.is_empty() {
+            return Err("no stream destinations configured".into());
+        }
         unsafe {
-            let aenc = make_audio_encoder(cfg.audio_kbps);
+            let aenc = make_audio_encoder(cfg.audio_kbps, 0);
+            let mut outputs: Vec<*mut obs::obs_output_t> = Vec::new();
+            let mut services: Vec<*mut obs::obs_service_t> = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            let mut ok: Vec<bool> = Vec::new();
 
-            // Custom RTMP service holding the server URL + stream key.
-            let ssettings = obs::obs_data_create();
-            obs::obs_data_set_string(ssettings, cstr("server").as_ptr(), cstr(server).as_ptr());
-            obs::obs_data_set_string(ssettings, cstr("key").as_ptr(), cstr(key).as_ptr());
-            let service = obs::obs_service_create(
-                cstr("rtmp_custom").as_ptr(),
-                cstr("framdrop_service").as_ptr(),
-                ssettings,
-                std::ptr::null_mut(),
-            );
-            obs::obs_data_release(ssettings);
-
-            let output = obs::obs_output_create(
-                cstr("rtmp_output").as_ptr(),
-                cstr("framdrop_stream").as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            obs::obs_output_set_audio_encoder(output, aenc, 0);
-            obs::obs_output_set_service(output, service);
-            // Auto-reconnect on a dropped connection: 20 attempts, 2s apart.
-            // libobs keeps the output "active" and flips `obs_output_reconnecting`
-            // while it retries, so a brief network hiccup no longer kills the stream.
-            obs::obs_output_set_reconnect_settings(output, 20, 2);
-
-            let mut used = "";
+            // Primary destination: find a working video encoder by trying ids.
+            let (o0, s0) = make_rtmp_output_service(0, &dests[0]);
+            obs::obs_output_set_audio_encoder(o0, aenc, 0);
+            obs::obs_output_set_service(o0, s0);
+            obs::obs_output_set_reconnect_settings(o0, 20, 2);
+            let mut used = String::new();
             let mut venc: *mut obs::obs_encoder_t = std::ptr::null_mut();
             let mut last_err = String::new();
-            for &id in cfg.encoder_ids() {
+            for id in cfg.encoder_ids() {
                 let e = make_video_encoder(id, cfg);
                 if e.is_null() {
                     continue;
                 }
-                obs::obs_output_set_video_encoder(output, e);
-                if obs::obs_output_start(output) {
-                    used = id;
+                obs::obs_output_set_video_encoder(o0, e);
+                if obs::obs_output_start(o0) {
+                    used = id.to_string();
                     venc = e;
                     break;
                 }
-                let p = obs::obs_output_get_last_error(output);
+                let p = obs::obs_output_get_last_error(o0);
                 if !p.is_null() {
                     last_err = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
                 }
                 obs::obs_encoder_release(e);
             }
-
             if venc.is_null() {
-                obs::obs_output_release(output);
-                obs::obs_service_release(service);
+                obs::obs_output_release(o0);
+                obs::obs_service_release(s0);
                 obs::obs_encoder_release(aenc);
                 return Err(format!("could not start streaming: {last_err}"));
             }
+            outputs.push(o0);
+            services.push(s0);
+            names.push(dests[0].name.clone());
+            ok.push(true);
 
-            Ok(Streamer { output, venc, aenc, service, encoder: used })
+            // Secondary destinations reuse the shared encoders.
+            for (i, d) in dests.iter().enumerate().skip(1) {
+                let (o, s) = make_rtmp_output_service(i, d);
+                obs::obs_output_set_audio_encoder(o, aenc, 0);
+                obs::obs_output_set_video_encoder(o, venc);
+                obs::obs_output_set_service(o, s);
+                obs::obs_output_set_reconnect_settings(o, 20, 2);
+                let started = obs::obs_output_start(o);
+                outputs.push(o);
+                services.push(s);
+                names.push(d.name.clone());
+                ok.push(started);
+            }
+
+            Ok(MultiStreamer { outputs, services, venc, aenc, encoder: used, names, ok })
         }
     }
 
@@ -1286,6 +1621,35 @@ impl Engine {
         }
     }
 
+    /// Create a stinger (video) transition (`obs_stinger_transition`, #36).
+    ///
+    /// Plays `path` between scenes, swapping the program at `transition_point_ms`
+    /// (time-based, `tp_type = 1`). The clip's own audio is mixed in; the swap and
+    /// total duration come from the video, so `transition_start`'s duration arg is
+    /// ignored for this kind (it must still be non-zero to *animate* rather than cut).
+    pub fn create_stinger_transition(
+        &self, path: &str, transition_point_ms: i64, cx: u32, cy: u32,
+    ) -> Transition {
+        unsafe {
+            let settings = obs::obs_data_create();
+            obs::obs_data_set_string(settings, cstr("path").as_ptr(), cstr(path).as_ptr());
+            // tp_type: 1 = time (ms), 2 = frame. We expose the time form.
+            obs::obs_data_set_int(settings, cstr("tp_type").as_ptr(), 1);
+            obs::obs_data_set_int(settings, cstr("transition_point").as_ptr(), transition_point_ms);
+            let src = obs::obs_source_create_private(
+                cstr("obs_stinger_transition").as_ptr(),
+                cstr("framdrop_transition").as_ptr(),
+                settings,
+            );
+            obs::obs_data_release(settings);
+            obs::obs_transition_set_size(src, cx, cy);
+            obs::obs_transition_set_alignment(src, obs::OBS_ALIGN_CENTER);
+            obs::obs_transition_set_scale_type(src, obs::obs_transition_scale_type_OBS_TRANSITION_SCALE_ASPECT);
+            self.tracked.borrow_mut().push(src);
+            Transition(src)
+        }
+    }
+
     /// Route a transition onto an output channel (0 = program).
     pub fn set_output_transition(&self, channel: u32, t: &Transition) {
         unsafe { obs::obs_set_output_source(channel, t.0) };
@@ -1295,6 +1659,15 @@ impl Engine {
     /// initial program scene and for "cut" switches.
     pub fn transition_to_scene(&self, t: &Transition, scene: &Scene) {
         unsafe { obs::obs_transition_set(t.0, scene.source) };
+    }
+
+    /// Drop the transition's strong reference to its active scene (the program
+    /// channel renders black until the next `transition_to_scene`). Needed before
+    /// tearing down every scene at once (a collection switch) so the transition
+    /// doesn't keep a scene we're about to destroy alive — same hold that the
+    /// shutdown path clears (see `do_shutdown`).
+    pub fn clear_transition(&self, t: &Transition) {
+        unsafe { obs::obs_transition_clear(t.0) };
     }
 
     /// Animate the transition from its current scene to `scene` over
@@ -1325,7 +1698,7 @@ impl Engine {
         cfg: &EncoderConfig,
     ) -> Result<ReplayBuffer, String> {
         unsafe {
-            let aenc = make_audio_encoder(cfg.audio_kbps);
+            let aenc = make_audio_encoder(cfg.audio_kbps, 0);
 
             let osettings = obs::obs_data_create();
             obs::obs_data_set_string(osettings, cstr("directory").as_ptr(), cstr(dir).as_ptr());
@@ -1350,17 +1723,17 @@ impl Engine {
             }
             obs::obs_output_set_audio_encoder(output, aenc, 0);
 
-            let mut used = "";
+            let mut used = String::new();
             let mut venc: *mut obs::obs_encoder_t = std::ptr::null_mut();
             let mut last_err = String::new();
-            for &id in cfg.encoder_ids() {
+            for id in cfg.encoder_ids() {
                 let e = make_video_encoder(id, cfg);
                 if e.is_null() {
                     continue;
                 }
                 obs::obs_output_set_video_encoder(output, e);
                 if obs::obs_output_start(output) {
-                    used = id;
+                    used = id.to_string();
                     venc = e;
                     break;
                 }
@@ -1443,6 +1816,11 @@ impl Engine {
             //    enumeration instead of guessing a fixed sleep: once libobs reports
             //    no remaining sources, every deferred destroy has run.
             wait_for_sources_drained(Duration::from_millis(1500));
+            // Free the stats-dock CPU sampler (#35) before tearing down the core.
+            let cpu = self.cpu_info.replace(std::ptr::null_mut());
+            if !cpu.is_null() {
+                obs::os_cpu_usage_info_destroy(cpu);
+            }
             obs::obs_shutdown();
         }
     }
@@ -1454,15 +1832,17 @@ impl Drop for Engine {
     }
 }
 
-/// Build an AAC audio encoder bound to the main audio output.
-unsafe fn make_audio_encoder(kbps: i64) -> *mut obs::obs_encoder_t {
+/// Build an AAC audio encoder bound to audio mixer `mixer` (0..5). Mixer 0 is the
+/// main mix (stream + track 1); higher mixers feed the separate recording tracks
+/// for multi-track VODs (#31).
+unsafe fn make_audio_encoder(kbps: i64, mixer: usize) -> *mut obs::obs_encoder_t {
     let settings = obs::obs_data_create();
     obs::obs_data_set_int(settings, cstr("bitrate").as_ptr(), kbps);
     let aenc = obs::obs_audio_encoder_create(
         cstr("ffmpeg_aac").as_ptr(),
-        cstr("framdrop_aac").as_ptr(),
+        cstr(&format!("framdrop_aac_{mixer}")).as_ptr(),
         settings,
-        0,
+        mixer,
         std::ptr::null_mut(),
     );
     obs::obs_data_release(settings);
@@ -1505,6 +1885,14 @@ unsafe fn make_video_encoder(id: &str, cfg: &EncoderConfig) -> *mut obs::obs_enc
     if let Some((k, v)) = preset {
         obs::obs_data_set_string(settings, cstr(k).as_ptr(), cstr(v).as_ptr());
     }
+    // H.264 profile + B-frames (#29). Both keys are honored by NVENC/x264/QSV/AMF;
+    // an empty profile / negative bframes leaves the encoder default.
+    if !cfg.profile.is_empty() {
+        obs::obs_data_set_string(settings, cstr("profile").as_ptr(), cstr(&cfg.profile).as_ptr());
+    }
+    if cfg.bframes >= 0 {
+        obs::obs_data_set_int(settings, cstr("bf").as_ptr(), cfg.bframes);
+    }
 
     let enc = obs::obs_video_encoder_create(
         cstr(id).as_ptr(),
@@ -1517,6 +1905,33 @@ unsafe fn make_video_encoder(id: &str, cfg: &EncoderConfig) -> *mut obs::obs_enc
         obs::obs_encoder_set_video(enc, obs::obs_get_video());
     }
     enc
+}
+
+/// Build a custom-RTMP `rtmp_output` + its `rtmp_custom` service for one stream
+/// destination (#30). `idx` keeps each output/service name unique across the
+/// simultaneous destinations. The output has no encoders/service attached yet —
+/// the caller wires the shared encoders + this service before starting.
+unsafe fn make_rtmp_output_service(
+    idx: usize,
+    dest: &StreamDest,
+) -> (*mut obs::obs_output_t, *mut obs::obs_service_t) {
+    let ssettings = obs::obs_data_create();
+    obs::obs_data_set_string(ssettings, cstr("server").as_ptr(), cstr(&dest.server).as_ptr());
+    obs::obs_data_set_string(ssettings, cstr("key").as_ptr(), cstr(&dest.key).as_ptr());
+    let service = obs::obs_service_create(
+        cstr("rtmp_custom").as_ptr(),
+        cstr(&format!("framdrop_service_{idx}")).as_ptr(),
+        ssettings,
+        std::ptr::null_mut(),
+    );
+    obs::obs_data_release(ssettings);
+    let output = obs::obs_output_create(
+        cstr("rtmp_output").as_ptr(),
+        cstr(&format!("framdrop_stream_{idx}")).as_ptr(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    (output, service)
 }
 
 /// Number of output finalizers still running on background threads. Lets the
@@ -1577,6 +1992,73 @@ fn finalize_output(f: OutputFinalize) {
     thread::spawn(move || {
         // `f` is used only as a whole here, so the closure captures the entire
         // `Send` bundle rather than its individual (non-Send) raw-pointer fields.
+        f.run();
+        PENDING_FINALIZERS.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+/// Finalizer for a multistream session (#30): several outputs that SHARE one
+/// video + audio encoder. All outputs are stopped and confirmed inactive first,
+/// then released, and only THEN are the shared encoders released once (releasing
+/// them while any output still feeds from them would be a use-after-free).
+struct MultiOutputFinalize {
+    outputs: Vec<*mut obs::obs_output_t>,
+    services: Vec<*mut obs::obs_service_t>,
+    encoders: Vec<*mut obs::obs_encoder_t>,
+}
+unsafe impl Send for MultiOutputFinalize {}
+
+impl MultiOutputFinalize {
+    fn run(self) {
+        unsafe {
+            for &o in &self.outputs {
+                if !o.is_null() {
+                    obs::obs_output_stop(o);
+                }
+            }
+            for &o in &self.outputs {
+                if o.is_null() {
+                    continue;
+                }
+                let mut waited = 0;
+                while obs::obs_output_active(o) && waited < 4000 {
+                    thread::sleep(Duration::from_millis(50));
+                    waited += 50;
+                }
+                if obs::obs_output_active(o) {
+                    obs::obs_output_force_stop(o);
+                    let mut w2 = 0;
+                    while obs::obs_output_active(o) && w2 < 1000 {
+                        thread::sleep(Duration::from_millis(50));
+                        w2 += 50;
+                    }
+                }
+            }
+            for &o in &self.outputs {
+                if !o.is_null() {
+                    obs::obs_output_release(o);
+                }
+            }
+            // Shared encoders: released exactly once, after every output is gone.
+            for &e in &self.encoders {
+                if !e.is_null() {
+                    obs::obs_encoder_release(e);
+                }
+            }
+            for &s in &self.services {
+                if !s.is_null() {
+                    obs::obs_service_release(s);
+                }
+            }
+        }
+    }
+}
+
+/// Stop + release a multistream session off the UI thread (mirrors
+/// [`finalize_output`] but for several outputs sharing encoders).
+fn finalize_multi(f: MultiOutputFinalize) {
+    PENDING_FINALIZERS.fetch_add(1, Ordering::SeqCst);
+    thread::spawn(move || {
         f.run();
         PENDING_FINALIZERS.fetch_sub(1, Ordering::SeqCst);
     });
@@ -1670,22 +2152,42 @@ fn output_stats(output: *mut obs::obs_output_t) -> OutputStats {
 #[derive(Clone, Copy, Default)]
 pub struct RenderStats {
     pub fps: f64,
+    /// Average time the GPU takes to composite one frame (ns). Rising toward the
+    /// frame budget (1/fps) means the render path is close to overloaded.
+    pub avg_frame_time_ns: u64,
     pub total_frames: u32,
+    /// Frames the render thread missed (GPU couldn't composite in time) — "render lag".
     pub lagged_frames: u32,
+    /// Total frames submitted to the video output (denominator for encoding lag).
+    pub encoded_frames: u32,
+    /// Frames the video output had to skip because encoding fell behind — "encoding lag".
+    pub skipped_frames: u32,
+}
+
+/// Process/system resource stats for the performance dock (#35).
+#[derive(Clone, Copy, Default)]
+pub struct SystemStats {
+    /// This process's CPU usage as a percentage (can exceed 100 on multi-core).
+    pub cpu_percent: f64,
+    /// Resident set size of this process, in bytes.
+    pub memory_bytes: u64,
+    /// Free space on the recording volume, in bytes (0 if unknown).
+    pub free_disk_bytes: u64,
 }
 
 /// An active (or finalizing) recording. Call [`Recorder::stop`] to finalize.
 pub struct Recorder {
     output: *mut obs::obs_output_t,
     venc: *mut obs::obs_encoder_t,
-    aenc: *mut obs::obs_encoder_t,
-    encoder: &'static str,
+    /// One AAC encoder per recording audio track (#31).
+    aencs: Vec<*mut obs::obs_encoder_t>,
+    encoder: String,
 }
 
 impl Recorder {
     /// The video encoder type id actually in use (e.g. "obs_nvenc_h264_tex").
-    pub fn encoder(&self) -> &'static str {
-        self.encoder
+    pub fn encoder(&self) -> &str {
+        &self.encoder
     }
 
     /// Whether the output is still active.
@@ -1696,6 +2198,23 @@ impl Recorder {
     /// Current health snapshot (frames written, bytes, etc.).
     pub fn stats(&self) -> OutputStats {
         output_stats(self.output)
+    }
+
+    /// Pause or resume recording (#31). Returns whether the call took effect (the
+    /// ffmpeg muxer supports pausing; streaming outputs don't). The wall clock keeps
+    /// running but no frames are written while paused.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        unsafe {
+            if !obs::obs_output_can_pause(self.output) {
+                return false;
+            }
+            obs::obs_output_pause(self.output, paused)
+        }
+    }
+
+    /// Whether the recording is currently paused.
+    pub fn is_paused(&self) -> bool {
+        unsafe { obs::obs_output_paused(self.output) }
     }
 
     /// Stop recording and finalize the file. Consuming `self` triggers `Drop`,
@@ -1710,55 +2229,85 @@ impl Drop for Recorder {
         }
         // Hand off to a background finalizer so the UI thread never blocks while
         // the muxer flushes (the source of the "can't stop / can't close" freeze).
+        let mut encoders = vec![self.venc];
+        encoders.extend(self.aencs.drain(..));
         finalize_output(OutputFinalize {
             output: self.output,
-            encoders: vec![self.venc, self.aenc],
+            encoders,
             service: std::ptr::null_mut(),
         });
         self.output = std::ptr::null_mut();
     }
 }
 
-/// An active live stream. Call [`Streamer::stop`] (or drop) to end it.
-pub struct Streamer {
-    output: *mut obs::obs_output_t,
-    venc: *mut obs::obs_encoder_t,
-    aenc: *mut obs::obs_encoder_t,
-    service: *mut obs::obs_service_t,
-    encoder: &'static str,
+/// One RTMP stream destination for multistreaming (#30): a friendly `name`, the
+/// RTMP `server` URL, and the `key`.
+#[derive(Clone)]
+pub struct StreamDest {
+    pub name: String,
+    pub server: String,
+    pub key: String,
 }
 
-impl Streamer {
+/// An active live stream to one or more destinations (#30). `stop` (or drop) ends
+/// all of them and finalizes the shared encoders off-thread.
+pub struct MultiStreamer {
+    outputs: Vec<*mut obs::obs_output_t>,
+    services: Vec<*mut obs::obs_service_t>,
+    venc: *mut obs::obs_encoder_t,
+    aenc: *mut obs::obs_encoder_t,
+    encoder: String,
+    names: Vec<String>,
+    ok: Vec<bool>,
+}
+
+impl MultiStreamer {
     /// The video encoder type id in use (e.g. "obs_nvenc_h264_tex").
-    pub fn encoder(&self) -> &'static str {
-        self.encoder
+    pub fn encoder(&self) -> &str {
+        &self.encoder
     }
 
-    /// Whether the stream output is still active/connected.
+    /// Per-destination display names (same order as [`MultiStreamer::stats`]).
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Whether destination `i` started successfully.
+    pub fn started(&self, i: usize) -> bool {
+        self.ok.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether the primary destination (and thus the session) is still active.
     pub fn is_active(&self) -> bool {
-        unsafe { obs::obs_output_active(self.output) }
+        self.outputs.first().map(|&o| unsafe { obs::obs_output_active(o) }).unwrap_or(false)
     }
 
-    /// Current health snapshot (dropped frames, bytes sent, congestion, …).
+    /// Health snapshot of the primary destination (for the title-bar readouts).
     pub fn stats(&self) -> OutputStats {
-        output_stats(self.output)
+        self.outputs.first().map(|&o| output_stats(o)).unwrap_or_default()
     }
 
-    /// Stop streaming (consuming `self` triggers `Drop`).
+    /// Per-destination health snapshots (same order as [`MultiStreamer::names`]).
+    pub fn all_stats(&self) -> Vec<OutputStats> {
+        self.outputs.iter().map(|&o| output_stats(o)).collect()
+    }
+
+    /// Stop every destination (consuming `self` triggers `Drop`).
     pub fn stop(self) {}
 }
 
-impl Drop for Streamer {
+impl Drop for MultiStreamer {
     fn drop(&mut self) {
-        if self.output.is_null() {
+        if self.outputs.is_empty() {
             return;
         }
-        finalize_output(OutputFinalize {
-            output: self.output,
+        finalize_multi(MultiOutputFinalize {
+            outputs: std::mem::take(&mut self.outputs),
+            services: std::mem::take(&mut self.services),
             encoders: vec![self.venc, self.aenc],
-            service: self.service,
         });
-        self.output = std::ptr::null_mut();
+        self.venc = std::ptr::null_mut();
+        self.aenc = std::ptr::null_mut();
     }
 }
 
@@ -1876,6 +2425,13 @@ pub struct PreviewState {
     /// via `obs_render_main_texture`). Used for the studio-mode PREVIEW pane, which
     /// renders the queued (not-yet-live) scene directly.
     pub render_source: usize,
+    /// During an interactive crop drag (#18): the full *uncropped* source rect in
+    /// canvas coords (x, y, w, h). Drawn as a dim outline so the user sees the
+    /// region being trimmed away. None when not cropping.
+    pub crop_outline: Option<(f32, f32, f32, f32)>,
+    /// Interact pop-out (#20): when nonzero, render only this `obs_source_t*`
+    /// full-bleed at native resolution (used by the separate Interact window).
+    pub single_source: usize,
 }
 
 /// A GPU preview rendered by libobs directly into a native window (like OBS's
@@ -1889,6 +2445,7 @@ pub struct Preview {
 
 const COL_EMERALD: u32 = 0xFF81B910; // ABGR
 const COL_WHITE: u32 = 0xFFFFFFFF;
+const COL_CROP_DIM: u32 = 0x80B0B0B0; // ABGR, semi-transparent grey (crop extent outline)
 
 unsafe fn draw_solid_rect(x: f32, y: f32, w: f32, h: f32) {
     obs::gs_matrix_push();
@@ -1900,6 +2457,33 @@ unsafe fn draw_solid_rect(x: f32, y: f32, w: f32, h: f32) {
 
 unsafe extern "C" fn preview_draw(param: *mut c_void, cx: u32, cy: u32) {
     let state = &*(param as *const Mutex<PreviewState>);
+
+    // Interact pop-out (#20): render just one source full-bleed at its native
+    // resolution (no scene crop/transform, no selection overlay), letterboxed into
+    // the window. `view` is published so the window's WndProc can map cursor→source.
+    let single = state.lock().unwrap().single_source;
+    if single != 0 {
+        let src = single as *mut obs::obs_source_t;
+        let sw = obs::obs_source_get_width(src).max(1) as f32;
+        let sh = obs::obs_source_get_height(src).max(1) as f32;
+        let scale = (cx as f32 / sw).min(cy as f32 / sh);
+        let vw = sw * scale;
+        let vh = sh * scale;
+        let vx = (cx as f32 - vw) / 2.0;
+        let vy = (cy as f32 - vh) / 2.0;
+        {
+            let mut s = state.lock().unwrap();
+            s.canvas_w = sw; s.canvas_h = sh; s.view = (vx, vy, vw, vh);
+        }
+        obs::gs_viewport_push();
+        obs::gs_projection_push();
+        obs::gs_ortho(0.0, sw, 0.0, sh, -100.0, 100.0);
+        obs::gs_set_viewport(vx as i32, vy as i32, vw as i32, vh as i32);
+        obs::obs_source_video_render(src);
+        obs::gs_projection_pop();
+        obs::gs_viewport_pop();
+        return;
+    }
 
     let mut ovi = obs::obs_video_info::default();
     if !obs::obs_get_video_info(&mut ovi) {
@@ -1916,12 +2500,12 @@ unsafe extern "C" fn preview_draw(param: *mut c_void, cx: u32, cy: u32) {
     let vx = (cx as f32 - vw) / 2.0;
     let vy = (cy as f32 - vh) / 2.0;
 
-    let (sel, render_source) = {
+    let (sel, render_source, crop_outline) = {
         let mut s = state.lock().unwrap();
         s.canvas_w = bw;
         s.canvas_h = bh;
         s.view = (vx, vy, vw, vh);
-        (s.sel_box, s.render_source)
+        (s.sel_box, s.render_source, s.crop_outline)
     };
 
     obs::gs_viewport_push();
@@ -1942,6 +2526,18 @@ unsafe extern "C" fn preview_draw(param: *mut c_void, cx: u32, cy: u32) {
         let t = bw * 0.003; // outline thickness (canvas units)
         let hs = bw * 0.02; // resize-handle size
 
+        // During a crop drag, outline the full uncropped source extent (dim) so the
+        // trimmed-away border is visible around the live (cropped) box.
+        if let Some((ox, oy, ow, oh)) = crop_outline {
+            obs::gs_effect_set_color(color, COL_CROP_DIM);
+            while obs::gs_effect_loop(solid, tech.as_ptr()) {
+                draw_solid_rect(ox, oy, ow, t); // top
+                draw_solid_rect(ox, oy + oh - t, ow, t); // bottom
+                draw_solid_rect(ox, oy, t, oh); // left
+                draw_solid_rect(ox + ow - t, oy, t, oh); // right
+            }
+        }
+
         obs::gs_effect_set_color(color, COL_EMERALD);
         while obs::gs_effect_loop(solid, tech.as_ptr()) {
             draw_solid_rect(bx, by, bw_, t); // top
@@ -1949,9 +2545,17 @@ unsafe extern "C" fn preview_draw(param: *mut c_void, cx: u32, cy: u32) {
             draw_solid_rect(bx, by, t, bh_); // left
             draw_solid_rect(bx + bw_ - t, by, t, bh_); // right
         }
+        // Grips: corners (resize / corner-crop) + edge midpoints (edge-crop with Alt).
         obs::gs_effect_set_color(color, COL_WHITE);
         while obs::gs_effect_loop(solid, tech.as_ptr()) {
-            draw_solid_rect(bx + bw_ - hs, by + bh_ - hs, hs, hs); // handle
+            let cxs = [bx, bx + bw_ - hs];
+            let cys = [by, by + bh_ - hs];
+            for &cx in &cxs { for &cy in &cys { draw_solid_rect(cx, cy, hs, hs); } }
+            // Edge midpoints.
+            draw_solid_rect(bx + (bw_ - hs) / 2.0, by, hs, hs); // top
+            draw_solid_rect(bx + (bw_ - hs) / 2.0, by + bh_ - hs, hs, hs); // bottom
+            draw_solid_rect(bx, by + (bh_ - hs) / 2.0, hs, hs); // left
+            draw_solid_rect(bx + bw_ - hs, by + (bh_ - hs) / 2.0, hs, hs); // right
         }
     }
 
@@ -2018,6 +2622,112 @@ pub fn apply_box_raw(item: usize, x: f32, y: f32, w: f32, h: f32) {
         obs::obs_sceneitem_set_bounds(it, bounds.as_ptr() as *const obs::vec2);
         obs::obs_sceneitem_set_pos(it, pos.as_ptr() as *const obs::vec2);
     }
+}
+
+/// Current crop (left, top, right, bottom) of a raw scene-item pointer.
+pub fn sceneitem_crop_raw(item: usize) -> (i32, i32, i32, i32) {
+    if item == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut c = obs::obs_sceneitem_crop::default();
+    unsafe { obs::obs_sceneitem_get_crop(item as *mut obs::obs_sceneitem_t, &mut c) };
+    (c.left, c.top, c.right, c.bottom)
+}
+
+/// The source's own pixel size (width, height) behind a raw scene-item pointer.
+pub fn sceneitem_source_size_raw(item: usize) -> (u32, u32) {
+    if item == 0 {
+        return (0, 0);
+    }
+    unsafe {
+        let src = obs::obs_sceneitem_get_source(item as *mut obs::obs_sceneitem_t);
+        if src.is_null() {
+            return (0, 0);
+        }
+        (obs::obs_source_get_width(src), obs::obs_source_get_height(src))
+    }
+}
+
+/// Apply a source-pixel crop plus the canvas-space bounds box in one shot. Used by
+/// the interactive-crop drag (#18) in the preview WndProc, which only has the raw
+/// pointer. Crop is trimmed *before* the STRETCH bounds, matching the crop modal.
+pub fn apply_crop_box_raw(item: usize, cl: i32, ct: i32, cr: i32, cb: i32, x: f32, y: f32, w: f32, h: f32) {
+    if item == 0 {
+        return;
+    }
+    let it = item as *mut obs::obs_sceneitem_t;
+    let crop = obs::obs_sceneitem_crop {
+        left: cl.max(0), top: ct.max(0), right: cr.max(0), bottom: cb.max(0),
+    };
+    let pos: [f32; 2] = [x, y];
+    let bounds: [f32; 2] = [w.max(1.0), h.max(1.0)];
+    unsafe {
+        obs::obs_sceneitem_set_crop(it, &crop);
+        obs::obs_sceneitem_set_bounds_type(it, obs::obs_bounds_type_OBS_BOUNDS_STRETCH);
+        obs::obs_sceneitem_set_bounds(it, bounds.as_ptr() as *const obs::vec2);
+        obs::obs_sceneitem_set_pos(it, pos.as_ptr() as *const obs::vec2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source interaction forwarding (OBS's "Interact"): route mouse/keyboard events
+// from the preview into an interactive source (e.g. the CEF browser). Coordinates
+// are source-local pixels. Raw-pointer entry points so the preview WndProc can
+// call them without holding a `Source`. `modifiers` is an obs_interaction_flags
+// bitmask; `button` is an obs_mouse_button_type (0 left / 1 middle / 2 right).
+// ---------------------------------------------------------------------------
+
+/// Forward a mouse-move (or mouse-leave) into the source's interaction handler.
+pub fn send_mouse_move_raw(source: usize, x: i32, y: i32, modifiers: u32, mouse_leave: bool) {
+    if source == 0 {
+        return;
+    }
+    let ev = obs::obs_mouse_event { modifiers, x, y };
+    unsafe { obs::obs_source_send_mouse_move(source as *mut obs::obs_source_t, &ev, mouse_leave) };
+}
+
+/// Forward a mouse button press/release.
+pub fn send_mouse_click_raw(source: usize, x: i32, y: i32, modifiers: u32, button: i32, mouse_up: bool, click_count: u32) {
+    if source == 0 {
+        return;
+    }
+    let ev = obs::obs_mouse_event { modifiers, x, y };
+    unsafe { obs::obs_source_send_mouse_click(source as *mut obs::obs_source_t, &ev, button, mouse_up, click_count) };
+}
+
+/// Forward a mouse-wheel scroll (deltas in WHEEL_DELTA units, like Win32).
+pub fn send_mouse_wheel_raw(source: usize, x: i32, y: i32, modifiers: u32, x_delta: i32, y_delta: i32) {
+    if source == 0 {
+        return;
+    }
+    let ev = obs::obs_mouse_event { modifiers, x, y };
+    unsafe { obs::obs_source_send_mouse_wheel(source as *mut obs::obs_source_t, &ev, x_delta, y_delta) };
+}
+
+/// Set/clear keyboard focus on the source (so the browser shows a caret etc.).
+pub fn send_focus_raw(source: usize, focus: bool) {
+    if source == 0 {
+        return;
+    }
+    unsafe { obs::obs_source_send_focus(source as *mut obs::obs_source_t, focus) };
+}
+
+/// Forward a key press/release. `text` is the typed character(s) for printable
+/// keys (empty for control keys); `native_vkey`/`native_scancode` are the Win32
+/// virtual-key and scancode.
+pub fn send_key_raw(source: usize, modifiers: u32, native_vkey: u32, native_scancode: u32, text: &str, key_up: bool) {
+    if source == 0 {
+        return;
+    }
+    let ctext = std::ffi::CString::new(text).unwrap_or_default();
+    let mut ev = obs::obs_key_event {
+        modifiers,
+        text: ctext.as_ptr() as *mut std::os::raw::c_char,
+        native_modifiers: 0,
+        native_scancode,
+        native_vkey,
+    };
+    unsafe { obs::obs_source_send_key_click(source as *mut obs::obs_source_t, &mut ev, key_up) };
 }
 
 /// The most recent composited frame, RGBA8, written by the libobs video thread.

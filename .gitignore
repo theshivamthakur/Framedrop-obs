@@ -20,6 +20,11 @@
 # ---- Logs / scratch ----
 *.log
 
+# ---- Benchmark output (machine-specific) ----
+# Per-run CSVs + generated comparison.md from scripts/bench-resources.ps1.
+# Reproducible via that script; the published numbers live in README.md.
+/bench/
+
 # ---- OS cruft ----
 Thumbs.db
 Desktop.ini
