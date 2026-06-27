@@ -10,7 +10,7 @@
 //! opaque id). On a match the hook pushes [`HotEvent::Fire`] with that id and the
 //! app dispatches it. The Hotkeys settings tab puts an action into "listening"
 //! mode and the next key combo (or single key, for PTT) the hook sees is captured.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
@@ -160,6 +160,12 @@ static PTT_DOWN: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Listening mode: 0 = none, 1 = capture a chord, 2 = capture a single key (PTT).
 static LISTEN: AtomicU32 = AtomicU32::new(0);
+/// The main window HWND (set when it's subclassed). The LL hook skips firing while
+/// this window is the foreground one, because the hook is unreliable under the app's
+/// own foreground rendering load — the window's WndProc fires those hotkeys instead
+/// (see `fire_from_msg`). When FramDrop is in the background the hook fires normally,
+/// so a global hotkey still works. Splitting by foreground keeps them from doubling.
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Enable the global push-to-talk key while any source uses PTT.
 pub fn set_ptt_enabled(on: bool) {
@@ -194,6 +200,38 @@ pub fn listen_key() {
 /// Take the most recently captured chord/key (after a [`HotEvent::Rebound`]).
 pub fn take_captured() -> Option<Captured> {
     CAPTURED.lock().unwrap().take()
+}
+
+/// Whether a rebind is currently armed (so the window-message key path knows to try
+/// capturing). Cheap to poll from the main window's WndProc on every keydown.
+pub fn listening() -> bool {
+    LISTEN.load(Ordering::Relaxed) != 0
+}
+
+/// Capture a rebind key from a real window message (WM_KEYDOWN/WM_SYSKEYDOWN). This
+/// mirrors the low-level hook's capture logic but is driven by the main window's
+/// WndProc, because the global hook installs-but-never-fires on some systems (the
+/// same reason Ctrl+Z is window-message driven). Returns true if the key was consumed
+/// as a binding (so the WndProc can swallow it). Whichever path fires first wins —
+/// the other sees `LISTEN == 0` and does nothing.
+pub fn capture_from_msg(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+    match LISTEN.load(Ordering::Relaxed) {
+        2 => {
+            // PTT: any single key, including a bare modifier (e.g. Right Ctrl).
+            *CAPTURED.lock().unwrap() = Some(Captured::Key(vk));
+            LISTEN.store(0, Ordering::Relaxed);
+            push(HotEvent::Rebound);
+            true
+        }
+        1 if !is_modifier(vk) => {
+            *CAPTURED.lock().unwrap() = Some(Captured::Combo(Combo { ctrl, shift, alt, vk }));
+            LISTEN.store(0, Ordering::Relaxed);
+            push(HotEvent::Rebound);
+            true
+        }
+        // A bare modifier while listening for a chord — keep waiting for the real key.
+        _ => false,
+    }
 }
 
 /// Take and clear all pending hotkey events (called from the UI timer).
@@ -262,6 +300,47 @@ extern "system" {
     fn CallNextHookEx(hhk: isize, code: i32, w: usize, l: isize) -> isize;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
     fn GetAsyncKeyState(vk: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+}
+
+/// Record the main window HWND so the LL hook can tell when FramDrop is foreground.
+pub fn set_main_hwnd(h: isize) {
+    MAIN_HWND.store(h, Ordering::Relaxed);
+}
+
+/// Whether FramDrop's main window is the current foreground window.
+fn framdrop_is_foreground() -> bool {
+    let main = MAIN_HWND.load(Ordering::Relaxed);
+    main != 0 && unsafe { GetForegroundWindow() } == main
+}
+
+/// Fire PTT / bound-chord events from a real window message (the focused-window path,
+/// twin of [`fire_undo`]). The LL hook is starved/timed-out under the app's own
+/// foreground render load, so when FramDrop is focused its WndProc drives hotkeys
+/// instead. Only reached while FramDrop is foreground, so it never doubles with the
+/// hook (which skips firing then). `down` is true for keydown, false for keyup (PTT).
+pub fn fire_from_msg(vk: u32, ctrl: bool, shift: bool, alt: bool, down: bool) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ptt = PTT_VK.load(Ordering::Relaxed);
+    if ptt != 0 && vk == ptt && PTT_ENABLED.load(Ordering::Relaxed) {
+        if down && !PTT_DOWN.swap(true, Ordering::Relaxed) {
+            push(HotEvent::PttDown);
+        } else if !down && PTT_DOWN.swap(false, Ordering::Relaxed) {
+            push(HotEvent::PttUp);
+        }
+    }
+    if down && !is_modifier(vk) {
+        let cur = Combo { ctrl, shift, alt, vk };
+        if let Ok(binds) = BINDS.lock() {
+            for b in binds.iter() {
+                if b.combo == cur {
+                    push(HotEvent::Fire(b.id));
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn ll_proc(code: i32, wparam: usize, lparam: isize) -> isize {
@@ -290,6 +369,14 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: usize, lparam: isize) -> is
                 }
                 // else: a bare modifier — keep listening for the real key.
             }
+            return CallNextHookEx(0, code, wparam, lparam);
+        }
+
+        // When FramDrop is the foreground window its WndProc drives hotkeys/Ctrl+Z via
+        // real window messages (the LL hook is unreliable under the app's own render
+        // load). Skip firing here then so the two paths can't double-fire; the hook
+        // still fires for global use while FramDrop is in the background.
+        if framdrop_is_foreground() {
             return CallNextHookEx(0, code, wparam, lparam);
         }
 

@@ -375,6 +375,23 @@ impl Source {
         }
         out
     }
+
+    /// Reload a browser source by invoking its "refreshnocache" property button — the
+    /// same action obs-browser exposes in its Properties dialog. No-op for any source
+    /// that doesn't expose that button (i.e. anything but a browser source).
+    pub fn refresh_browser(&self) {
+        unsafe {
+            let props = obs::obs_source_properties(self.0);
+            if props.is_null() {
+                return;
+            }
+            let prop = obs::obs_properties_get(props, cstr("refreshnocache").as_ptr());
+            if !prop.is_null() {
+                obs::obs_property_button_clicked(prop, self.0 as *mut c_void);
+            }
+            obs::obs_properties_destroy(props);
+        }
+    }
 }
 
 /// A filter captured for persistence: its type id, display name, and the full
@@ -2592,6 +2609,16 @@ impl Preview {
     /// Resize the preview surface (call when the host window region changes).
     pub fn resize(&self, cx: u32, cy: u32) {
         unsafe { obs::obs_display_resize(self.display, cx, cy) };
+    }
+
+    /// Enable/disable rendering of this display. A disabled obs_display is skipped
+    /// entirely by the render loop (zero GPU), unlike merely hiding its window —
+    /// the draw callback (and `obs_render_main_texture`) keeps running for a hidden
+    /// but enabled display. We disable whenever the pane isn't actually on screen
+    /// (studio PREVIEW pane while studio mode is off; either pane under a modal), so
+    /// the live preview doesn't burn GPU re-compositing into an invisible surface.
+    pub fn set_enabled(&self, enabled: bool) {
+        unsafe { obs::obs_display_set_enabled(self.display, enabled) };
     }
 }
 

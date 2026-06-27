@@ -10,7 +10,7 @@ use slint::{SharedString, VecModel};
 use crate::gpu_preview;
 use crate::hotkeys::{self, HotAction};
 use crate::model::App;
-use crate::ui::{AppWindow, AudioRow, HotkeyRow, PropRow, SceneRow, SourceRow};
+use crate::ui::{AppWindow, AudioRow, CollectionRow, HotkeyRow, PropRow, SceneRow, SourceRow};
 
 pub(crate) const PALETTE: [u32; 5] = [0xFF1E90FF, 0xFF59C95A, 0xFFD060E0, 0xFF40D0E0, 0xFF4060F0];
 
@@ -225,10 +225,51 @@ pub(crate) fn set_collections(ui: &AppWindow, app: &App) {
         names.sort_by_key(|n| n.to_lowercase());
     }
     let idx = names.iter().position(|n| n == &app.collection).unwrap_or(0) as i32;
-    ui.set_collections(std::rc::Rc::new(VecModel::from(
-        names.iter().map(|n| SharedString::from(n.as_str())).collect::<Vec<_>>(),
-    )).into());
+
+    // Build a card per collection: scene count + distinct (non-group) source count.
+    // The active collection's counts come from live state (its file may lag unsaved
+    // edits); the others are read from disk. The search box filters by name here
+    // (Slint 1.16 has no string.contains), skipping disk reads for hidden rows.
+    let query = ui.get_collection_search().to_lowercase();
+    let live = crate::scenes::capture_scene_collection(app);
+    let rows: Vec<CollectionRow> = names
+        .iter()
+        .filter(|n| query.is_empty() || n.to_lowercase().contains(&query))
+        .map(|n| {
+            let active = n == &app.collection;
+            let (scenes, sources) = if active {
+                collection_counts(&live)
+            } else {
+                crate::scenes::load_collection(n)
+                    .map(|sc| collection_counts(&sc))
+                    .unwrap_or((0, 0))
+            };
+            CollectionRow {
+                name: SharedString::from(n.as_str()),
+                scenes,
+                summary: SharedString::from(format!("{} Scenes • {} Sources", scenes, sources)),
+                active,
+            }
+        })
+        .collect();
+
+    ui.set_collections_info(std::rc::Rc::new(VecModel::from(rows)).into());
     ui.set_collection_index(idx);
+    ui.set_active_collection(SharedString::from(app.collection.as_str()));
+}
+
+/// (scene count, distinct non-group source count) for a saved collection.
+fn collection_counts(sc: &crate::scenes::SceneCollection) -> (i32, i32) {
+    use std::collections::HashSet;
+    let mut srcs: HashSet<&str> = HashSet::new();
+    for s in &sc.scenes {
+        for src in &s.sources {
+            if !src.is_group {
+                srcs.insert(src.name.as_str());
+            }
+        }
+    }
+    (sc.scenes.len() as i32, srcs.len() as i32)
 }
 
 /// Populate the multistream destinations editor (#30) from the persisted targets.

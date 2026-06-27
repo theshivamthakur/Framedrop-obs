@@ -190,6 +190,15 @@ pub(crate) struct App {
     // committed to `undo` once the drag actually moves, so a click that selects but
     // doesn't move never records a no-op undo entry.
     pub(crate) pending_transform: Option<crate::UndoOp>,
+    // Double-click detection for source rows (last clicked index + time). Selecting a
+    // source rebuilds the row list, which recreates the Slint elements and resets
+    // their built-in double-click counter, so we detect the double-click here instead.
+    pub(crate) last_src_click: Option<(usize, Instant)>,
+    // Recently deleted scene collections (#27), newest last, so a collection delete can
+    // be undone with Ctrl+Z. Holds (name, snapshot) of the live collection captured at
+    // delete time; the per-collection undo stack can't cover this since deleting a
+    // collection switches collections (which clears that stack).
+    pub(crate) deleted_collections: Vec<(String, crate::scenes::SceneCollection)>,
     pub(crate) engine: Engine,
 }
 

@@ -38,6 +38,10 @@ slint::slint! {
     export struct StreamTargetRow { name: string, server: string, key: string, enabled: bool }
     // kind: 0=float, 1=int, 2=bool, 3=list
     export struct PropRow { key: string, label: string, kind: int, value: float, min: float, max: float, step: float, options: [string], suffix: string, value-text: string }
+    // A scene-collection card (#27 UI): `summary` is the pre-formatted
+    // "N Scenes • M Sources" line; `scenes` drives the empty-collection warning;
+    // `active` marks the loaded collection (green accent + dot).
+    export struct CollectionRow { name: string, scenes: int, summary: string, active: bool }
 
     component Divider inherits Rectangle { background: Theme.border-panel; }
 
@@ -214,11 +218,16 @@ slint::slint! {
         // black out the live preview. The source context menu DOES pop up at the cursor
         // and can extend over the preview, so it must hide the child window or its top
         // items (Properties/Filters/Crop) render behind the preview.
+        // Full-window modals must black out the live preview (they sit over its
+        // airspace). The source context menu is NOT here: it's capped + scrolled to
+        // stay strictly below the preview pane, so it never enters that airspace and
+        // the preview can keep running live behind it.
         out property <bool> preview-occluded:
             root.show-props || root.show-filter-props || root.show-add-filter
             || root.show-confirm || root.show_settings
             || root.show-add-audio || root.show-add-source || root.show-rename
-            || root.show-crop || root.show-src-menu;
+            || root.show-collection-rename
+            || root.show-crop;
 
         callback switch-scene(int);
         callback add-scene();
@@ -226,9 +235,12 @@ slint::slint! {
         callback duplicate-scene(int);
         callback duplicate-source(int);
         // Scene collections (#27): named scene/audio graphs, switchable at runtime.
-        in property <[string]> collections;
+        in property <[CollectionRow]> collections-info;
+        in property <string> active-collection;
         in-out property <int> collection-index: 0;
-        callback switch-collection(int);
+        in-out property <string> collection-search;
+        callback switch-collection(string);
+        callback filter-collections();
         callback new-collection();
         callback duplicate-collection();
         callback delete-collection();
@@ -241,6 +253,8 @@ slint::slint! {
         in-out property <string> rename-text;
         property <int> rename-idx: -1;
         callback select-source(int);
+        // Single click on a source row (selects; a fast second click opens Properties).
+        callback source-row-clicked(int);
         callback toggle-source-visible(int);
         callback toggle-source-lock(int);
         callback delete-source(int);
@@ -276,6 +290,8 @@ slint::slint! {
         // Source interaction (OBS's "Interact") for browser sources.
         callback toggle-interact();
         in property <bool> interacting;
+        // Reload a browser source's page (OBS's "Refresh" / refreshnocache).
+        callback refresh-browser(int);
         // Source crop (OBS's crop): trim source edges in source pixels.
         callback open-crop();
         callback confirm-crop(string, string, string, string); // l, t, r, b
@@ -537,14 +553,64 @@ slint::slint! {
                             IconBtn { cmds: "M12 5V19 M5 12H19"; c: Theme.emerald-main; clicked => { root.new-collection(); } }
                             IconBtn { cmds: "M9 9h10v10H9z M5 15H4V5h10v1"; clicked => { root.duplicate-collection(); } }
                             IconBtn { cmds: "M4 20h4l10-10-4-4-10 10z M14 6l4 4";
-                                clicked => { root.collection-rename-text = root.collections[root.collection-index]; root.show-collection-rename = true; } }
+                                clicked => { root.collection-rename-text = root.active-collection; root.show-collection-rename = true; } }
                             IconBtn { cmds: "M4 7h16 M9 7V5h6v2 M6 7l1 13h10l1-13"; c: #c0656e; clicked => { root.delete-collection(); } }
                         }
-                        Rectangle { height: 4px; }
-                        ComboBox {
-                            model: root.collections;
-                            current-index <=> root.collection-index;
-                            selected => { root.switch-collection(self.current-index); }
+                        Rectangle { height: 6px; }
+                        // Search box: filters the card list by name. Filtering happens
+                        // Rust-side (Slint 1.16 has no string.contains) on `edited`.
+                        Rectangle {
+                            height: 32px; border-radius: 6px; background: Theme.bg-base;
+                            border-width: 1px; border-color: Theme.border-panel;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 8px; spacing: 8px;
+                                Ico { y: (parent.height - 16px)/2; commands: "M11 4a7 7 0 100 14 7 7 0 000-14z M20 20l-4-4"; c: Theme.text-muted; }
+                                search-in := LineEdit {
+                                    placeholder-text: "Search collections...";
+                                    text <=> root.collection-search;
+                                    edited => { root.filter-collections(); }
+                                }
+                            }
+                        }
+                        Rectangle { height: 8px; }
+                        // Collection cards: icon + name (+ active dot / empty warning) +
+                        // "N Scenes • M Sources". Active card gets the green accent.
+                        for c[i] in root.collections-info : Rectangle {
+                            height: 54px; border-radius: 6px;
+                            background: c.active ? Theme.active-item : (ccard-ta.has-hover ? Theme.bg-row : transparent);
+                            Rectangle { x: 0; width: 3px; height: parent.height - 12px; y: 6px;
+                                border-radius: 1.5px; background: c.active ? Theme.emerald-main : transparent; }
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; spacing: 10px;
+                                Rectangle {
+                                    width: 38px; height: 38px; y: (parent.height - 38px)/2;
+                                    border-radius: 9px; background: Theme.bg-card;
+                                    Ico { commands: "M3 5h18v11H3z M9 20h6 M12 16v4";
+                                        c: c.active ? Theme.emerald-main : Theme.text-muted; }
+                                }
+                                VerticalLayout {
+                                    alignment: center; spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 7px; alignment: start;
+                                        Text { text: c.name; color: Theme.text-main; font-size: 13px;
+                                            font-weight: 600; vertical-alignment: center; overflow: elide; }
+                                        if c.active : Rectangle { width: 8px; height: 8px; border-radius: 4px;
+                                            y: (parent.height - 8px)/2; background: Theme.emerald-main; }
+                                        if c.scenes == 0 : Ico { width: 15px; height: 15px;
+                                            commands: "M12 4L3 19h18z M12 10v4 M12 17h.01"; c: #e0a060; }
+                                    }
+                                    Text { text: c.summary;
+                                        color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            ccard-ta := TouchArea {
+                                clicked => { root.switch-collection(c.name); }
+                                double-clicked => {
+                                    root.collection-rename-text = c.name;
+                                    root.show-collection-rename = true;
+                                }
+                            }
                         }
                         Rectangle { height: 8px; }
                         Divider { height: 1px; }
@@ -831,7 +897,9 @@ slint::slint! {
                                             }
                                         }
                                         moved => { if (srcbox.drag-index == i) { srcbox.drag-dy = self.mouse-y - self.py; } }
-                                        clicked => { root.select-source(i); }
+                                        // Selects on a single click; a fast second click on the same row
+                                        // opens Properties (double-click detected in Rust — see source-row-clicked).
+                                        clicked => { root.source-row-clicked(i); }
                                     }
                                     HorizontalLayout {
                                         // Indent grouped children so the hierarchy reads at a glance.
@@ -1341,9 +1409,9 @@ slint::slint! {
         // ===================== SOURCE CONTEXT MENU (#19) =====================
         // Themed in-app popup (matches the app theme; replaces the native menu).
         // Opened at the cursor from a source row's right press. The full-window
-        // backdrop dismisses it on an outside click. It pops up inside the sources
-        // panel (below the preview), so it does not overlap the GPU-preview child
-        // window — no preview-occluded handling needed.
+        // backdrop dismisses it on an outside click. It is capped to the space
+        // BELOW the preview pane and scrolls if taller, so it never overlaps the
+        // GPU-preview child window — which is why it's absent from preview-occluded.
         if root.show-src-menu : Rectangle {
             width: parent.width; height: parent.height;
             TouchArea {
@@ -1354,21 +1422,28 @@ slint::slint! {
             }
             Rectangle {
                 width: 196px;
-                height: menucol.preferred-height;
-                // Clamp to >= 6px so the menu (and its top items: Properties / Filters /
-                // Crop) can never clip off the top/left edge near a window border.
+                // Available vertical room below the preview pane. The menu is capped to
+                // this (scrolling when its content is taller) so it can never grow up
+                // into the preview's airspace and get hidden behind the GPU window.
+                property <length> avail: parent.height - (root.pv-y + root.pv-h) - 12px;
+                height: min(menucol.preferred-height, self.avail);
+                // x clamped >= 6px so it can't clip the window's left/right edge; y kept
+                // below the preview's bottom so it always stays clear of the preview.
                 x: max(6px, min(root.src-menu-x, parent.width - self.width - 6px));
-                y: max(6px, min(root.src-menu-y, parent.height - self.height - 6px));
+                y: max(root.pv-y + root.pv-h + 6px, min(root.src-menu-y, parent.height - self.height - 6px));
                 background: Theme.bg-card;
                 border-width: 1px; border-color: Theme.border-panel; border-radius: 7px;
+                clip: true;
                 TouchArea {} // swallow clicks on gaps so the backdrop doesn't close it
-                menucol := VerticalLayout {
+                ScrollView {
+                    menucol := VerticalLayout {
                     padding: 5px; spacing: 1px;
                     // Per-source actions (hidden for a group header, which has no source).
                     if !root.src-menu-is-group : CtxMenuItem { label: "Properties"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-props(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Filters"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-filters(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Crop"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-crop(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Interact"; item-enabled: root.src-menu-is-browser; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.toggle-interact(); } }
+                    if root.src-menu-is-browser : CtxMenuItem { label: "Refresh"; chosen => { root.show-src-menu = false; root.refresh-browser(root.src-menu-index); } }
                     Rectangle { height: 1px; background: Theme.border-panel; }
                     CtxMenuItem { label: "Toggle Visibility"; chosen => { root.show-src-menu = false; root.toggle-source-visible(root.src-menu-index); } }
                     CtxMenuItem { label: "Toggle Lock"; chosen => { root.show-src-menu = false; root.toggle-source-lock(root.src-menu-index); } }
@@ -1393,6 +1468,7 @@ slint::slint! {
                     // Duplicate (top-level leaves + groups, not children) + remove.
                     if !root.src-menu-is-child : CtxMenuItem { label: "Duplicate"; chosen => { root.show-src-menu = false; root.duplicate-source(root.src-menu-index); } }
                     CtxMenuItem { label: "Remove"; label-color: #c0656e; chosen => { root.show-src-menu = false; root.delete-source(root.src-menu-index); } }
+                    }
                 }
             }
         }
@@ -2251,11 +2327,12 @@ slint::slint! {
                                             toggled => { root.set-hotkeys-enabled(self.checked); }
                                         }
                                         Text { text: "Nothing is bound by default. Click \"Set\" then press the keys you want. Show/hide and mute hotkeys are added automatically for each source, grouped by scene."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                        ScrollView {
-                                            vertical-stretch: 1;
-                                            VerticalLayout {
-                                                spacing: 4px; alignment: start;
-                                                for row in root.hotkey-rows : hkrow := Rectangle {
+                                        // The whole settings body is already inside a ScrollView; a
+                                        // nested ScrollView here would collapse to ~0px height (its
+                                        // parent is content-sized), so lay the rows out directly.
+                                        VerticalLayout {
+                                            spacing: 4px; alignment: start;
+                                            for row in root.hotkey-rows : hkrow := Rectangle {
                                                     property <bool> listening: !row.header && root.hk-listening == row.id;
                                                     height: row.header ? 28px : 36px;
                                                     background: row.header ? transparent : Theme.bg-card;
@@ -2298,7 +2375,6 @@ slint::slint! {
                                                     }
                                                 }
                                             }
-                                        }
                                     }
                                 }
                             }

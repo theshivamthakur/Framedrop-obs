@@ -51,8 +51,13 @@ if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$Stage\bin\64bit" | Out-Null
 
 # 3. Copy the OBS runtime (bin, obs-plugins, data) excluding debug symbols.
+# /XD obs-browser: skip the CEF runtime *profile* dir (cache, cookies, GPUCache,
+# logs, Local Storage) that the browser source writes into bin\64bit at run time.
+# It's stale dev-session state - CEF recreates it on first launch - so shipping it
+# only bloats the build and leaks dev cookies. The actual browser binaries
+# (libcef.dll, obs-browser*.dll/.exe) live in obs-plugins\64bit and are untouched.
 Write-Host "Copying OBS runtime..."
-robocopy "$Run\bin\64bit"        "$Stage\bin\64bit"        /E /XF *.pdb *.mp4 *.flv *.mkv /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy "$Run\bin\64bit"        "$Stage\bin\64bit"        /E /XF *.pdb *.mp4 *.flv *.mkv /XD "$Run\bin\64bit\obs-browser" /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy "$Run\obs-plugins\64bit" "$Stage\obs-plugins\64bit" /E /XF *.pdb /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy "$Run\data"             "$Stage\data"             /E /XF *.pdb /NFL /NDL /NJH /NJS /NP | Out-Null
 # robocopy exit codes 0-7 are success (1 = files copied); 8+ is an error. Reset so
