@@ -94,6 +94,10 @@ pub(crate) struct App {
     pub(crate) scenes: Vec<SceneModel>,
     pub(crate) active: usize,
     pub(crate) selected: usize,
+    // Multi-select for grouping (#24): extra selected sources, held by raw
+    // obs_source_t* so the set survives the index shifts that grouping causes.
+    // Ctrl-click toggles membership; a plain click resets it to the clicked row.
+    pub(crate) marked: Vec<usize>,
     pub(crate) scene_n: u32,
     pub(crate) color_n: u32,
     pub(crate) audio: Vec<AudioModel>,
@@ -123,6 +127,9 @@ pub(crate) struct App {
     pub(crate) confirm_stop: bool,
     // Which output a pending in-app confirm dialog will stop, if accepted.
     pub(crate) pending_stop: Option<PendingStop>,
+    // Which output a pending "Start …?" confirm will begin, if accepted (so a
+    // stream/recording never goes live by an accidental single click).
+    pub(crate) pending_start: Option<PendingStart>,
     // When the current stream/recording started (for the elapsed-time readouts).
     pub(crate) stream_start: Option<Instant>,
     pub(crate) record_start: Option<Instant>,
@@ -190,11 +197,23 @@ pub(crate) struct App {
     // committed to `undo` once the drag actually moves, so a click that selects but
     // doesn't move never records a no-op undo entry.
     pub(crate) pending_transform: Option<crate::UndoOp>,
+    // Double-click detection for source rows (last clicked index + time). Selecting a
+    // source rebuilds the row list, which recreates the Slint elements and resets
+    // their built-in double-click counter, so we detect the double-click here instead.
+    pub(crate) last_src_click: Option<(usize, Instant)>,
+    // Recently deleted scene collections (#27), newest last, so a collection delete can
+    // be undone with Ctrl+Z. Holds (name, snapshot) of the live collection captured at
+    // delete time; the per-collection undo stack can't cover this since deleting a
+    // collection switches collections (which clears that stack).
+    pub(crate) deleted_collections: Vec<(String, crate::scenes::SceneCollection)>,
     pub(crate) engine: Engine,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum PendingStop { Record, Stream }
+
+#[derive(Clone, Copy)]
+pub(crate) enum PendingStart { Record, Stream }
 
 /// A highlighted entry in the "Add Source" picker.
 #[derive(Clone)]

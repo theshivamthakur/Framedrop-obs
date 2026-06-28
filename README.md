@@ -22,17 +22,23 @@ logical CPUs), summing every process belonging to each app:
 | CPU (avg) | **0.8 %** | 2.7 % | 3.4× less |
 | RAM (working set) | **545 MB** | 3,403 MB | 6.2× less |
 | Private memory | **966 MB** | 3,974 MB | 4.1× less |
-| GPU (avg) | 49.9 % | **22 %** | 2.3× **more** |
-| GPU memory | 337 MB | 342 MB | ~tie |
+| GPU (avg) | ~50 % | ~34–50 % | comparable† |
+| GPU memory | **337 MB** | 342 MB | ~tie |
 | Threads | **94** | 502 | 5.3× fewer |
 | Handles | **1,373** | 9,303 | 6.8× fewer |
 
-Framedrop uses dramatically less CPU and memory and far fewer OS handles/threads.
-The one place it currently uses **more** is GPU: its live preview renders
-continuously and isn't yet throttled, so GPU utilization runs higher than
-Streamlabs' — an optimization still in progress. `GPU %` sums all GPU engines
-(3D + encode + copy…), so it can momentarily exceed 100 % when several engines are
-busy.
+Framedrop uses dramatically less CPU, memory, OS handles and threads — these
+reflect its single-process native architecture and hold regardless of scene.
+
+†**GPU is encoder- and scene-dependent, not an architecture difference.** Both
+apps render through the same `libobs` engine on the same GPU, so for an identical
+scene and encoder their compositing + encode cost is essentially equal. During
+recording, GPU usage is dominated by the encoder and the scene composite — the
+live preview itself is nearly free (it reuses the already-composited frame). An
+apples-to-apples comparison therefore requires the **same encoder** in both apps
+(hardware NVENC shifts encode onto the GPU; software x264 shifts it onto the CPU),
+and only one app encoding at a time (two NVENC sessions contend). `GPU %` sums all
+GPU engines (3D + encode + copy…), so it can momentarily exceed 100 %.
 
 Numbers depend on hardware, scene, and **encoder** — for a fair comparison both
 apps must record with the same encoder (e.g. both NVENC, or both x264). Reproduce

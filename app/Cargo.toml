@@ -18,6 +18,14 @@ slint = { version = "1", features = ["unstable-fontique-08", "raw-window-handle-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
+# Render the companion-app pairing QR (PC LAN URL + token) shown in the Tip Jar
+# panel. Pure-Rust, no system deps; we rasterize it to a Slint image ourselves.
+qrcode = "0.14"
+# FramDrop Pro sign-in (#40 Phase 2): Google OAuth desktop flow + Firebase REST
+# (no Firebase Rust SDK exists). `ureq` is a small blocking rustls HTTP client;
+# `sha2` computes the PKCE S256 challenge. JSON parsing reuses serde_json above.
+ureq = { version = "2", features = ["json", "tls"] }
+sha2 = "0.10"
 # Read the Slint window's native HWND so the GPU preview (#15) can parent its
 # obs_display child window. Matches the version Slint re-exports (rwh 0.6).
 raw-window-handle = "0.6"

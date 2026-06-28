@@ -17,6 +17,16 @@
 .vscode/
 .claude/
 
+# ---- Local secrets (FramDrop Pro / Firebase) ----
+# Holds the Google OAuth + Firebase values; auto-loaded by run-framdrop.ps1.
+# NEVER commit — it carries the client secret.
+scripts/secrets.local.ps1
+
+# ---- Internal planning docs (not for the public repo) ----
+# Public docs (README, ARCHITECTURE, THIRD_PARTY_LICENSES) stay tracked.
+ROADMAP.md
+/docs/
+
 # ---- Logs / scratch ----
 *.log
 

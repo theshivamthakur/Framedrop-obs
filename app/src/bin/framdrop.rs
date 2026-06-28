@@ -22,6 +22,8 @@
 // binary's crate root, a plain `mod x;` would be looked up as a sibling in
 // `src/bin/` (where each loose .rs becomes its own binary target), so each
 // module path is pinned explicitly into the subdirectory.
+#[path = "framdrop/auth.rs"]
+mod auth;
 #[path = "framdrop/config.rs"]
 mod config;
 #[path = "framdrop/gpu_preview.rs"]
@@ -32,6 +34,8 @@ mod hotkeys;
 mod model;
 #[path = "framdrop/scenes.rs"]
 mod scenes;
+#[path = "framdrop/tip.rs"]
+mod tip;
 #[path = "framdrop/ui.rs"]
 mod ui;
 #[path = "framdrop/view.rs"]
@@ -86,7 +90,14 @@ const SOURCE_CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "M5 5h14v14H5z", "general"),
     ("browser", "Browser Source", "Web pages and interactive HTML overlays.",
         "M12 3a9 9 0 100 18 9 9 0 000-18z M3 12h18 M12 3c-3 3-3 15 0 18 M12 3c3 3 3 15 0 18", "general"),
+    ("tip", "Tip Overlay", "UPI tip alerts via the FramDrop companion app.",
+        "M12 3a9 9 0 100 18 9 9 0 000-18z M12 7v10 M9.5 14.5a2.5 2.5 0 002.5 2 2 2 0 000-4 2 2 0 010-4 2.5 2.5 0 012.5 2", "general"),
 ];
+
+/// Source-name prefix that marks a Tip Overlay (a browser source pointed at the local
+/// tip server). Used to gate the "Tip Settings" context-menu item and to re-open the
+/// Tip Jar config for the right source.
+pub(crate) const TIP_SOURCE_PREFIX: &str = "Tip Overlay";
 
 /// Icon for a nested-scene entry in the picker.
 const SCENE_ICON: &str = "M4 6h16v12H4z M4 10h16";
@@ -132,6 +143,90 @@ fn refresh_add_rows(ui: &AppWindow, app: &App) {
     ui.set_add_sel_name(SharedString::from("No source selected"));
     ui.set_add_sel_cat(SharedString::from("—"));
     ui.set_add_can_add(false);
+}
+
+/// Start a local recording with the current encoder + track config. Shared by the
+/// Record button and the "Start recording?" confirm; shows a toast on failure.
+fn begin_recording(app: &mut App, ui: &AppWindow) {
+    let path = format!("{}/framdrop_rec_{}.{}", app.rec_dir, timestamp(), app.rec_format);
+    let cfg = app.enc.clone();
+    let mask = app.recording_track_mask();
+    match app.engine.start_recording(&path, &cfg, mask) {
+        Ok(rec) => {
+            app.recording = Some(rec);
+            app.record_start = Some(Instant::now());
+            app.last_rec_bytes = 0;
+        }
+        Err(e) => show_toast(ui, app, &format!("Recording failed: {e}"), true),
+    }
+}
+
+/// Go live to the primary destination plus every enabled extra target (#30) — one
+/// encode, several RTMP outputs — optionally kicking off a paired recording. Shared
+/// by the Stream button and the "Start streaming?" confirm. Opens Settings if no
+/// stream key is set; shows a toast on failure.
+fn begin_streaming(app: &mut App, ui: &AppWindow) {
+    let server = ui.get_rtmp_server().to_string();
+    let key = ui.get_stream_key().to_string();
+    if key.trim().is_empty() {
+        ui.set_show_settings(true);
+        return;
+    }
+    let cfg = app.enc.clone();
+    let mut dests = vec![framdrop_engine::StreamDest { name: "Primary".into(), server, key }];
+    for t in load_settings().stream_targets.iter()
+        .filter(|t| t.enabled && !t.key.trim().is_empty() && !t.server.trim().is_empty())
+    {
+        dests.push(framdrop_engine::StreamDest {
+            name: if t.name.trim().is_empty() { t.server.clone() } else { t.name.clone() },
+            server: t.server.clone(), key: t.key.clone(),
+        });
+    }
+    match app.engine.start_multi_streaming(&dests, &cfg) {
+        Ok(s) => {
+            // Warn if a secondary destination didn't start.
+            let failed: Vec<String> = (1..s.names().len())
+                .filter(|&i| !s.started(i))
+                .map(|i| s.names()[i].clone()).collect();
+            if !failed.is_empty() {
+                show_toast(ui, app, &format!("Some destinations didn't start: {}", failed.join(", ")), true);
+            }
+            app.streaming = Some(s);
+            app.stream_start = Some(Instant::now());
+            app.last_stream_bytes = 0;
+            // Optionally start a recording at the same time.
+            if app.auto_record && app.recording.is_none() {
+                begin_recording(app, ui);
+            }
+        }
+        Err(e) => show_toast(ui, app, &format!("Stream failed: {e}"), true),
+    }
+}
+
+/// Make sure the tip sidecar is running (on a free port) for the current scenes and
+/// re-point every Tip Overlay browser source at the live overlay URL. The port saved
+/// in the scene collection can be stale — 8081 (or last session's port) may be taken
+/// this run — so without this the overlay/QR would target a dead or wrong port until
+/// the source is re-added. Persists the resolved port. Call once at startup when a
+/// tip source exists.
+fn ensure_tip_server(app: &mut App) {
+    let mut s = load_settings();
+    if s.tip_token.trim().is_empty() { s.tip_token = tip::gen_token(); }
+    let port = match tip::ensure_running(&s.tip_token, &s.tip_upi, s.tip_port) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("tip server: {e}"); return; }
+    };
+    s.tip_port = port;
+    save_settings(&s);
+    let url = tip::overlay_url();
+    for sc in &app.scenes {
+        for it in &sc.items {
+            if it.name.starts_with(TIP_SOURCE_PREFIX) {
+                it._source.set_string("url", &url);
+                it._source.refresh_browser();
+            }
+        }
+    }
 }
 
 /// Add a built-in source of the given kind to the scene currently being edited,
@@ -193,6 +288,35 @@ fn add_source_kind(app: &mut App, kind: &str) {
         let item = app.engine.scene_add(&app.scenes[a].scene, &src);
         item.set_box(full.0, full.1, full.2, full.3);
         app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
+        app.selected = 0;
+    } else if kind == "tip" {
+        // UPI Tip Overlay (#40): a browser source pointed at the bundled tip server's
+        // overlay. Launch the sidecar (lazily, generating + persisting a pairing token
+        // on first use), then add the transparent full-canvas overlay. The Tip Jar
+        // config (UPI + pairing QR) is opened by the caller after this returns.
+        let mut s = load_settings();
+        if s.tip_token.trim().is_empty() {
+            s.tip_token = tip::gen_token();
+        }
+        // Start the sidecar on a free port (the default 8081 may be taken) and persist
+        // the chosen port so the overlay URL + pairing QR stay consistent.
+        match tip::ensure_running(&s.tip_token, &s.tip_upi, s.tip_port) {
+            Ok(p) => s.tip_port = p,
+            Err(e) => eprintln!("tip server: {e}"),
+        }
+        save_settings(&s);
+        let n = app.scenes[a].items.len() + 1;
+        let name = format!("{TIP_SOURCE_PREFIX} {n}");
+        let src = app.engine.create_browser_source(&name, &tip::overlay_url(), app.canvas_w, app.canvas_h);
+        // The overlay plays a coin/alert sound on each tip. Reroute the page audio
+        // into OBS so it's captured into the stream/recording (and gets a mixer
+        // fader), and monitor it so the streamer hears the alert locally too.
+        src.set_bool("reroute_audio", true);
+        src.set_monitoring_type(2); // monitor + output
+        let linked = app.add_embedded_audio(src, &name);
+        let item = app.engine.scene_add(&app.scenes[a].scene, &src);
+        item.set_box(full.0, full.1, full.2, full.3);
+        app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx: full.0, by: full.1, bw: full.2, bh: full.3, linked_audio: Some(linked), is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
         app.selected = 0;
     } else if kind == "media" {
         if let Some(path) = rfd::FileDialog::new()
@@ -265,6 +389,23 @@ fn add_source_kind(app: &mut App, kind: &str) {
         app.scenes[a].items.insert(0, ItemModel { name, item, locked: false, bx, by, bw, bh, linked_audio: None, is_group: false, parent: None, collapsed: false, group_scene: None, _source: src });
         app.selected = 0;
     }
+    // #3: every audio-capable source gets a mixer entry. Some kinds wire their own
+    // embedded audio above (window/game/media); for the rest (browser, webcam,
+    // display-with-audio, …) surface it here so its volume is adjustable. Sources
+    // that produce no audio — text, image, color, slideshow — report `has_audio()`
+    // false and are naturally skipped.
+    if app.scenes[a].items.len() > before {
+        let needs_audio = {
+            let it = &app.scenes[a].items[0];
+            it.linked_audio.is_none() && it._source.has_audio()
+        };
+        if needs_audio {
+            let src = app.scenes[a].items[0]._source;
+            let name = app.scenes[a].items[0].name.clone();
+            let linked = app.add_embedded_audio(src, &name);
+            app.scenes[a].items[0].linked_audio = Some(linked);
+        }
+    }
     // Record for undo only if an item was actually added (some kinds open a file
     // picker that may be cancelled). New sources insert at the front (index 0).
     if app.scenes[a].items.len() > before {
@@ -311,6 +452,14 @@ pub(crate) struct ItemDesc {
     visible: bool,
     locked: bool,
     linked: bool,
+    // Audio mixer state (#3/#31). Volume, mute, sync offset and track-routing mask
+    // live on the obs_source itself, NOT in its settings JSON, so they must be
+    // captured/restored explicitly or an undone delete (or a duplicate) comes back
+    // at the default 0 dB / unmuted / track 1.
+    volume: f32,
+    muted: bool,
+    sync_offset_ms: i64,
+    audio_mixers: u32,
     // Source groups (#24): is_group marks a group header; parent names the group
     // this item belongs to (children); collapsed is the group's UI state.
     is_group: bool,
@@ -331,6 +480,10 @@ fn snapshot_item(it: &ItemModel) -> ItemDesc {
         visible: it.item.is_visible(),
         locked: it.locked,
         linked: it.linked_audio.is_some(),
+        volume: it._source.volume(),
+        muted: it._source.muted(),
+        sync_offset_ms: it._source.sync_offset_ms(),
+        audio_mixers: it._source.audio_mixers(),
         is_group: it.is_group,
         parent: it.parent.clone(),
         collapsed: it.collapsed,
@@ -355,6 +508,40 @@ fn unique_name(app: &App, base: &str) -> String {
         if !name_taken(app, &cand) { return cand; }
         n += 1;
     }
+}
+
+/// Create an independent copy of standalone audio source `audio_idx` — a fresh
+/// source capturing the same device, with its OWN volume/mute/monitoring — and
+/// return its new index in `app.audio`. Used so each scene gets a separate mic /
+/// desktop entry instead of sharing one source (whose volume would then be
+/// "universal" across every scene). Returns None for an embedded or missing source.
+fn clone_standalone_audio(app: &mut App, audio_idx: usize) -> Option<usize> {
+    let (type_id, settings, base, volume, muted, mixers, monitor, sync) = {
+        let a = app.audio.get(audio_idx)?;
+        if a.embedded { return None; }
+        let s = a.source;
+        (s.type_id(), s.settings_json(), a.name.clone(),
+         s.volume(), s.muted(), s.audio_mixers(), s.monitoring_type(), s.sync_offset_ms())
+    };
+    // Derive a clean root ("Mic / Aux 2" → "Mic / Aux") so repeated copies read
+    // naturally, then find the lowest free "<root> N" (N starts at 2).
+    let root = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string();
+    let root = if root.is_empty() { base.clone() } else { root };
+    let mut n = 2;
+    let name = loop {
+        let cand = format!("{root} {n}");
+        if !name_taken(app, &cand) { break cand; }
+        n += 1;
+    };
+    let src = app.engine.create_source_with_json(&type_id, &name, &settings);
+    src.set_volume(volume);
+    src.set_muted(muted);
+    src.set_audio_mixers(mixers);
+    src.set_monitoring_type(monitor);
+    src.set_sync_offset_ms(sync);
+    let meter = Volmeter::new(&src);
+    app.audio.push(AudioModel { name, source: src, embedded: false, meter, ptt: false });
+    Some(app.audio.len() - 1)
 }
 
 /// Re-sync libobs z-order to the list order for scene `i` (list index 0 = front).
@@ -438,6 +625,14 @@ fn recreate_into(app: &mut App, dst: usize, descs: &[ItemDesc], keep_names: bool
             for f in &d.filters { src.add_filter_with_settings(&f.type_id, &f.name, &f.settings); }
             let item = app.engine.scene_add(&target_scene, &src);
             let linked = if d.linked { Some(app.add_embedded_audio(src, &name)) } else { None };
+            // Restore audio mixer state (volume/mute/sync/track mask). These live on
+            // the obs_source, not in `settings`, so without this an undone delete or a
+            // duplicate would reset to 0 dB / unmuted / track 1. Set the track mask
+            // last: add_embedded_audio above forces it to 1.
+            src.set_volume(d.volume);
+            src.set_muted(d.muted);
+            src.set_sync_offset_ms(d.sync_offset_ms);
+            src.set_audio_mixers(d.audio_mixers);
             (item, src, linked, name)
         };
         item.set_box(d.bx, d.by, d.bw, d.bh);
@@ -608,6 +803,80 @@ fn add_to_group(app: &mut App, idx: usize, group: &str) {
     resync_zorder(app, a);
 }
 
+/// Multi-select grouping (#24): act on the marked set (raw source ptrs) in the
+/// edited scene. With exactly one marked group + ≥1 marked top-level leaf, the
+/// leaves are added to that group; with ≥2 marked top-level leaves and no marked
+/// group, they're collected into a new group. No-op otherwise. Reliable single
+/// path (vs the per-group "Add to" menu), so it replaces both for multi-select.
+fn group_marked(app: &mut App) {
+    let a = app.edit_idx();
+    let marked: std::collections::HashSet<usize> = app.marked.iter().copied().collect();
+    let is_marked = |it: &ItemModel| marked.contains(&it._source.as_raw());
+    // Raw ptrs of the marked top-level leaves (resolved fresh each step since
+    // grouping shifts indices) and the single marked group, if any.
+    let leaf_raws: Vec<usize> = app.scenes[a].items.iter()
+        .filter(|it| !it.is_group && it.parent.is_none() && is_marked(it))
+        .map(|it| it._source.as_raw()).collect();
+    if leaf_raws.is_empty() { return; }
+    let marked_groups: Vec<String> = app.scenes[a].items.iter()
+        .filter(|it| it.is_group && is_marked(it)).map(|it| it.name.clone()).collect();
+
+    if marked_groups.len() == 1 {
+        // Add every marked leaf into the one marked group (re-resolve by raw because
+        // each add_to_group shifts the list).
+        let gname = marked_groups[0].clone();
+        for raw in leaf_raws {
+            let idx = match app.scenes[a].items.iter().position(|it| it._source.as_raw() == raw) {
+                Some(i) => i, None => continue,
+            };
+            add_to_group(app, idx, &gname);
+        }
+    } else if marked_groups.is_empty() && leaf_raws.len() >= 2 {
+        // New group at the position of the topmost marked leaf; pull the leaves out
+        // (descending so indices stay valid) and reinsert them as its children.
+        app.undo.clear();
+        let mut idxs: Vec<usize> = app.scenes[a].items.iter().enumerate()
+            .filter(|(_, it)| !it.is_group && it.parent.is_none() && is_marked(it))
+            .map(|(i, _)| i).collect();
+        idxs.sort_unstable();
+        let anchor = idxs[0];
+        let mut n = 1;
+        while name_taken(app, &format!("Group {n}")) { n += 1; }
+        let gname = format!("Group {n}");
+        let priv_scene = app.engine.create_scene(&gname);
+        let parent_scene = app.scenes[a].scene;
+        let gsrc = priv_scene.as_source();
+        let gitem = app.engine.scene_add(&parent_scene, &gsrc);
+        let (cw, ch) = (app.canvas_w as f32, app.canvas_h as f32);
+        gitem.set_box(0.0, 0.0, cw, ch);
+        let mut children: Vec<ItemModel> = Vec::with_capacity(idxs.len());
+        for &i in idxs.iter().rev() {
+            let ni = move_source_to_scene(app, a, i, priv_scene);
+            let mut m = app.scenes[a].items.remove(i);
+            m.item = ni;
+            m.parent = Some(gname.clone());
+            children.push(m);
+        }
+        children.reverse(); // restore top-down order
+        // anchor is the smallest marked index, so nothing above it was removed → it
+        // still points at the slot the group header should occupy.
+        let header_pos = anchor.min(app.scenes[a].items.len());
+        app.scenes[a].items.insert(header_pos, ItemModel {
+            name: gname, item: gitem, locked: false,
+            bx: 0.0, by: 0.0, bw: cw, bh: ch, linked_audio: None,
+            is_group: true, parent: None, collapsed: false,
+            group_scene: Some(priv_scene), _source: gsrc,
+        });
+        let mut at = header_pos + 1;
+        for m in children { app.scenes[a].items.insert(at, m); at += 1; }
+        app.selected = header_pos;
+    } else {
+        return;
+    }
+    app.marked.clear();
+    resync_zorder(app, a);
+}
+
 /// Move the grouped child at `idx` back out to the parent scene as a top-level
 /// source (#24), placing it just below its former group's block.
 fn remove_from_group(app: &mut App, idx: usize) {
@@ -694,6 +963,9 @@ pub(crate) enum UndoOp {
     Order { scene: usize, order: Vec<usize> },
     /// Restore a scene's name.
     SceneName { scene: usize, name: String },
+    /// Restore a source's name (and its linked audio name). `src` is the source's raw
+    /// pointer, stable across reorders; the item index is resolved at apply time.
+    SourceName { scene: usize, src: usize, name: String },
     /// Undo "add source": delete the source with this raw pointer from `scene`.
     AddSource { scene: usize, src: usize },
     /// Undo "delete source": recreate the captured block at index `at` in `scene`.
@@ -787,6 +1059,48 @@ fn rename_scene_to(app: &mut App, i: usize, new: &str) -> bool {
     true
 }
 
+/// Rename source item `item_idx` in scene `scene` to `new` (the shared body of the
+/// rename handler and its undo). Renames the libobs source, the item's display name,
+/// and — in lockstep — its linked audio mixer entry ("<old> Audio" → "<new> Audio",
+/// #3). For a group header it also retargets every child's `parent` reference so the
+/// group stays intact. Returns false (no change) for an empty name, a bad index, or a
+/// no-op (same name). Unlike scenes, sources are tracked by pointer, not name, so a
+/// duplicate display name is harmless and not rejected.
+fn rename_source_to(app: &mut App, scene: usize, item_idx: usize, new: &str) -> bool {
+    let new = new.trim().to_string();
+    if new.is_empty() || scene >= app.scenes.len() || item_idx >= app.scenes[scene].items.len() {
+        return false;
+    }
+    let old = app.scenes[scene].items[item_idx].name.clone();
+    if new == old {
+        return false;
+    }
+    let (is_group, linked, src) = {
+        let it = &app.scenes[scene].items[item_idx];
+        (it.is_group, it.linked_audio.clone(), it._source)
+    };
+    // Rename the libobs source + the item's display name.
+    src.set_name(&new);
+    app.scenes[scene].items[item_idx].name = new.clone();
+    // Keep a linked (embedded) audio entry's mixer name in step with the source name.
+    if let Some(old_audio) = linked {
+        let new_audio = format!("{new} Audio");
+        if let Some(am) = app.audio.iter_mut().find(|a| a.name == old_audio) {
+            am.name = new_audio.clone();
+        }
+        app.scenes[scene].items[item_idx].linked_audio = Some(new_audio);
+    }
+    // Group header (#24): children reference their group by name — retarget them.
+    if is_group {
+        for it in &mut app.scenes[scene].items {
+            if it.parent.as_deref() == Some(old.as_str()) {
+                it.parent = Some(new.clone());
+            }
+        }
+    }
+    true
+}
+
 /// Safely remove scene `i` from the live graph (shared by the delete-scene handler
 /// and the undo of an add-scene): move program off it first, detach + release its
 /// sources (group-aware), fix the active/preview indices for the shift, and
@@ -870,6 +1184,14 @@ fn perform_undo(app: &mut App) -> Option<String> {
         }
         UndoOp::SceneName { scene, name } => {
             rename_scene_to(app, scene, &name);
+            "rename"
+        }
+        UndoOp::SourceName { scene, src, name } => {
+            if let Some(idx) = app.scenes.get(scene)
+                .and_then(|s| s.items.iter().position(|it| it._source.as_raw() == src))
+            {
+                rename_source_to(app, scene, idx, &name);
+            }
             "rename"
         }
         UndoOp::AddSource { scene, src } => {
@@ -1021,6 +1343,13 @@ fn rename_collection(app: &mut App, new: &str) {
 /// if it was the last, a fresh default-layout collection replaces it.
 fn delete_collection(app: &mut App) {
     let gone = app.collection.clone();
+    // Stash a live snapshot so the delete can be undone (Ctrl+Z) — capped at the last
+    // few. Captured here while `gone` is still the active collection.
+    let snapshot = capture_scene_collection(app);
+    app.deleted_collections.push((gone.clone(), snapshot));
+    const MAX_DELETED: usize = 10;
+    let n = app.deleted_collections.len();
+    if n > MAX_DELETED { app.deleted_collections.drain(0..n - MAX_DELETED); }
     let others: Vec<String> = list_collections().into_iter().filter(|n| n != &gone).collect();
     if let Some(next) = others.first().cloned() {
         switch_collection(app, &next); // saves `gone` first, then loads `next`
@@ -1034,6 +1363,22 @@ fn delete_collection(app: &mut App) {
         delete_collection_file(&gone);
         save_scene_collection(app);
     }
+}
+
+/// Undo the most recent collection delete (#27): re-create its file from the stashed
+/// snapshot and switch to it. Reuses a free name if the original was taken again.
+/// Returns the restored collection's name, or None if nothing was stashed.
+fn restore_deleted_collection(app: &mut App) -> Option<String> {
+    let (name, sc) = app.deleted_collections.pop()?;
+    // The original name may have been reused since; keep collection names unique.
+    let name = if list_collections().iter().any(|n| n == &name) {
+        unique_collection_name(&name)
+    } else {
+        name
+    };
+    save_collection(&name, &sc);
+    switch_collection(app, &name); // saves the current collection, then loads this one
+    Some(name)
 }
 
 /// The live scene/audio graph built from a collection (or the default layout),
@@ -1213,16 +1558,20 @@ fn build_graph(
             let embed_src = scenes_built.iter().flat_map(|s| s.items.iter())
                 .find(|it| it.linked_audio.as_deref() == Some(sa.name.as_str())
                     && matches!(it._source.type_id().as_str(),
-                        "game_capture" | "window_capture" | "ffmpeg_source"))
+                        "game_capture" | "window_capture" | "ffmpeg_source" | "browser_source"))
                 .map(|it| it._source);
             if let Some(src) = embed_src {
-                // Captures need capture_audio enabled; media (ffmpeg_source) already
-                // outputs audio, so only flip the flag for the capture types.
+                // Captures need capture_audio enabled; media (ffmpeg_source) and the tip
+                // overlay (browser_source, audio rerouted at create time) already output
+                // audio, so only flip the flag for the capture types.
                 if matches!(src.type_id().as_str(), "game_capture" | "window_capture") {
                     src.set_bool("capture_audio", true); // idempotent; enables it on migrated sources
                 }
                 src.set_volume(sa.volume);
                 src.set_muted(sa.muted || sa.ptt);
+                // The tip overlay monitors so the streamer hears the alert; monitoring is
+                // a source property (not in settings_json), so restore it explicitly.
+                src.set_monitoring_type(sa.monitor);
                 src.set_audio_mixers(sa.tracks.max(1) as u32); // #31 recording tracks
                 let meter = Volmeter::new(&src);
                 return Some(AudioModel { name: sa.name.clone(), source: src, embedded: true, meter, ptt: sa.ptt });
@@ -1299,7 +1648,40 @@ fn build_graph(
     LoadedGraph { scenes, audio, active, scene_n, color_n, transition_kind, transition_ms, stinger_path, stinger_point_ms, studio_mode }
 }
 
+/// Prepend the bundled `obs-plugins\64bit` directory to `PATH` so plugin DLLs and
+/// their dependencies resolve when the app is launched directly from an install or
+/// the portable build — not just via `run-framdrop.ps1` (which sets `PATH` itself).
+///
+/// The critical case is the **browser source**: `obs-browser.dll` lives in
+/// `obs-plugins\64bit` and dynamically links `libcef.dll` in that same directory.
+/// The Windows loader only finds `libcef.dll` if that directory is on `PATH`, so
+/// without this `obs-browser.dll` silently fails to load and the `browser_source`
+/// type never registers — which is exactly why browser sources worked under the dev
+/// script but vanished in the installed build. Other plugins load fine either way
+/// because libobs resolves the module path relative to the working directory.
+///
+/// Safe no-op in the dev layout: the path is only added when it actually exists
+/// (the `target\release` tree has no sibling `obs-plugins`), so the dev script's
+/// own `PATH` keeps providing the runtime there.
+fn ensure_plugin_dll_path() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(bin) = exe.parent() else { return };
+    // Installed/portable layout: ...\bin\64bit\framdrop.exe -> ...\obs-plugins\64bit
+    let Ok(plugins) = bin.join("..").join("..").join("obs-plugins").join("64bit").canonicalize()
+    else { return }; // doesn't exist (dev tree) -> nothing to add
+    let mut paths = vec![plugins];
+    if let Some(cur) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&cur));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Must run before Engine::new() loads plugin modules (obs_load_all_modules).
+    ensure_plugin_dll_path();
+
     let engine = Engine::new(&VideoConfig { width: W, height: H, fps: 60 })
         .map_err(|e| format!("engine init: {e}"))?;
 
@@ -1404,7 +1786,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tap, recording: None, streaming: None,
         scenes,
         audio,
-        active, selected: 0, scene_n, color_n,
+        active, selected: 0, marked: Vec::new(), scene_n, color_n,
         add_category: "all".into(), add_search: String::new(), add_selected: None,
         interacting: None,
         prop_target: None, prop_key: String::new(), prop_values: Vec::new(),
@@ -1416,6 +1798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         auto_record: settings.auto_record_with_stream,
         confirm_stop: settings.confirm_before_stop,
         pending_stop: None,
+        pending_start: None,
         stream_start: None, record_start: None,
         last_stream_bytes: 0, last_rec_bytes: 0, last_bitrate_at: None,
         toast_until: None, reconnecting: false,
@@ -1444,6 +1827,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         collection: collection_name,
         undo: Vec::new(),
         pending_transform: None,
+        last_src_click: None,
+        deleted_collections: Vec::new(),
         engine,
     }));
     // Reconcile saved bindings with the current scenes/sources + push them to the hook.
@@ -1479,6 +1864,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config::encoder_list().iter().map(|(_, l)| SharedString::from(l.as_str())).collect::<Vec<_>>(),
     )).into());
     settings_to_ui(&ui, &settings);
+    // Pro account (#40 Phase 2): if a session is stored, revalidate the Pro entitlement
+    // against Firestore in the background and refresh the badge (the stored email is
+    // kept — the refresh endpoint doesn't return it).
+    if !settings.account_refresh_token.is_empty() {
+        let uiw = ui.as_weak();
+        let rt = settings.account_refresh_token.clone();
+        std::thread::spawn(move || {
+            let res = auth::refresh(&rt);
+            let _ = slint::invoke_from_event_loop(move || {
+                let ui = match uiw.upgrade() { Some(u) => u, None => return };
+                if let Ok(acc) = res {
+                    let mut s = load_settings();
+                    if !acc.uid.is_empty() { s.account_uid = acc.uid; }
+                    s.account_refresh_token = acc.refresh_token;
+                    s.account_pro = acc.pro;
+                    save_settings(&s);
+                    ui.set_account_uid(SharedString::from(s.account_uid.as_str()));
+                    ui.set_account_pro(acc.pro);
+                }
+            });
+        });
+    }
     // Populate the (dynamic, scene-grouped) hotkey rows + master enable (#12).
     ui.set_hotkeys_enabled(app.borrow().hotkeys_enabled);
     set_hotkey_rows(&ui, &app.borrow());
@@ -1494,6 +1901,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_stinger_point(SharedString::from(a.stinger_point_ms.to_string().as_str()));
     }
     refresh(&ui, &scenes_m, &sources_m, &audio_m, &app.borrow());
+    // If the loaded scene collection has a Tip Overlay, start its sidecar now (on a
+    // free port) and re-point the overlay at the live URL — the saved port may be
+    // taken this session, so the overlay/QR must follow whatever port we bind.
+    {
+        let mut app_mut = app.borrow_mut();
+        let has_tip = app_mut.scenes.iter()
+            .any(|sc| sc.items.iter().any(|it| it.name.starts_with(TIP_SOURCE_PREFIX)));
+        if has_tip { ensure_tip_server(&mut app_mut); }
+    }
 
     macro_rules! on {
         ($setter:ident, |$app:ident $(, $arg:ident: $argty:ty)?| $body:block) => {{
@@ -1518,6 +1934,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let i = idx as usize;
         if i >= app.scenes.len() { return; }
         app.clear_interact();
+        app.marked.clear(); // multi-select is per-scene (#24)
         if app.studio_mode {
             // Studio mode: clicking a scene queues it as the preview; "Take"
             // commits it to program. The edit target becomes this scene.
@@ -1538,14 +1955,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.scenes.push(SceneModel { name, scene: sc, items: Vec::new(), audio: Vec::new() });
         let new_idx = app.scenes.len() - 1;
         // New scenes inherit the first scene's standalone audio (Mic + Desktop by
-        // default), so a fresh scene has your voice/desktop without re-adding them.
+        // default) so a fresh scene has your voice/desktop without re-adding them —
+        // but as INDEPENDENT copies, not the same shared source. Sharing one source
+        // across scenes made its volume/mute "universal" (a change in one scene hit
+        // every scene); each scene now gets its own device entry it can set freely.
         let inherit: Vec<usize> = app.scenes.first()
-            .map(|s| s.audio.iter().map(|m| m.src).collect())
+            .map(|s| s.audio.iter()
+                .filter_map(|m| app.audio.iter().position(|a| a.source.as_raw() == m.src))
+                .collect())
             .unwrap_or_default();
-        for raw in inherit {
-            if let Some(ai) = app.audio.iter().position(|a| a.source.as_raw() == raw) {
-                app.add_audio_member(new_idx, ai);
+        for ai in inherit {
+            if let Some(new_ai) = clone_standalone_audio(&mut app, ai) {
+                app.add_audio_member(new_idx, new_ai);
             }
+        }
+        // Desktop Audio is the default for every scene: if the inherited set has no
+        // desktop output capture (e.g. it was removed from the first scene, or there
+        // are no scenes to inherit from), add a fresh independent one so a new scene
+        // always captures system audio without re-adding it by hand.
+        let has_desktop = app.scenes[new_idx].audio.iter().any(|m|
+            app.audio.iter().any(|a| a.source.as_raw() == m.src
+                && a.source.type_id() == "wasapi_output_capture"));
+        if !has_desktop {
+            let mut name = "Desktop Audio".to_string();
+            let mut n = 2;
+            while name_taken(&app, &name) { name = format!("Desktop Audio {n}"); n += 1; }
+            let s = app.engine.create_audio_output_capture(&name);
+            s.set_audio_mixers(1); // track 1 only by default (#31)
+            let meter = Volmeter::new(&s);
+            app.audio.push(AudioModel { name, source: s, embedded: false, meter, ptt: false });
+            let ai = app.audio.len() - 1;
+            app.add_audio_member(new_idx, ai);
         }
         if app.studio_mode { app.preview_idx = new_idx; } else { app.go_to_program(new_idx); }
         app.sync_preview_showing();
@@ -1565,6 +2005,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // the old name for undo only when the rename actually took effect.
                 if rename_scene_to(&mut app, i, name.as_str()) {
                     push_undo(&mut app, UndoOp::SceneName { scene: i, name: old });
+                }
+            }
+            app_rc.borrow_mut().rebuild_hotkeys();
+            if let Some(ui) = uiw.upgrade() {
+                refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                set_hotkey_rows(&ui, &app_rc.borrow());
+            }
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_rename_source(move |idx, name| {
+            {
+                let mut app = app_rc.borrow_mut();
+                let scene = app.edit_idx();
+                let i = idx as usize;
+                if i >= app.scenes[scene].items.len() { return; }
+                // Capture the source pointer (stable for undo) + old name before renaming;
+                // record undo only when the rename actually took effect.
+                let src = app.scenes[scene].items[i]._source.as_raw();
+                let old = app.scenes[scene].items[i].name.clone();
+                if rename_source_to(&mut app, scene, i, name.as_str()) {
+                    push_undo(&mut app, UndoOp::SourceName { scene, src, name: old });
                 }
             }
             app_rc.borrow_mut().rebuild_hotkeys();
@@ -1744,7 +2209,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    on!(on_select_source, |app, idx: i32| { app.clear_interact(); app.selected = idx as usize; });
+    on!(on_select_source, |app, idx: i32| { app.clear_interact(); app.selected = idx as usize; app.marked.clear(); });
+    // Ctrl-click multi-select for grouping (#24): toggle the row's source in the
+    // marked set (held by raw ptr). Plain selection clears it (above).
+    on!(on_toggle_mark, |app, idx: i32| {
+        let a = app.edit_idx();
+        if let Some(raw) = app.scenes[a].items.get(idx as usize).map(|it| it._source.as_raw()) {
+            if let Some(p) = app.marked.iter().position(|&r| r == raw) { app.marked.remove(p); }
+            else { app.marked.push(raw); }
+            app.selected = idx as usize; // keep the last-touched row as the transform anchor
+        }
+    });
+    on!(on_group_marked, |app| { group_marked(&mut app); });
+    // Source-row click: select on a single click; a fast second click on the same row
+    // opens its Properties. Slint's own `double-clicked` can't be used here because
+    // selecting rebuilds the row list (recreating the elements and resetting Slint's
+    // click counter), so the double-click is timed in Rust.
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak(); let fm = filters_m.clone();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_source_row_clicked(move |idx| {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let open_props = {
+                let mut app = app_rc.borrow_mut();
+                app.clear_interact();
+                let i = idx as usize;
+                let now = Instant::now();
+                let dbl = app.last_src_click
+                    .map(|(li, lt)| li == i && now.duration_since(lt) < Duration::from_millis(400))
+                    .unwrap_or(false);
+                app.selected = i;
+                app.marked.clear(); // a plain click resets the multi-select set (#24)
+                // A confirmed double-click won't re-trigger on a third quick click.
+                app.last_src_click = if dbl { None } else { Some((i, now)) };
+                let a = app.edit_idx();
+                dbl && app.scenes[a].items.get(i).map(|it| !it.is_group).unwrap_or(false)
+            };
+            refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+            if open_props {
+                let mut app = app_rc.borrow_mut();
+                let a = app.edit_idx(); let s = app.selected;
+                if s < app.scenes[a].items.len() {
+                    // A Tip Overlay's "properties" is its Tip Jar (UPI + pairing QR),
+                    // matching the right-click → Properties path (see `on_open_props`).
+                    if app.scenes[a].items[s].name.starts_with(TIP_SOURCE_PREFIX) {
+                        drop(app);
+                        view::populate_tip(&ui);
+                    } else {
+                        let src = app.scenes[a].items[s]._source;
+                        populate_props(&ui, &mut app, src, &fm);
+                    }
+                }
+            }
+        });
+    }
     on!(on_toggle_source_visible, |app, idx: i32| {
         let a = app.edit_idx(); let i = idx as usize;
         if i < app.scenes[a].items.len() {
@@ -1825,20 +2343,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     on!(on_ungroup_source, |app, idx: i32| { ungroup_group(&mut app, idx as usize); });
     on!(on_remove_from_group, |app, idx: i32| { remove_from_group(&mut app, idx as usize); });
     on!(on_toggle_group_collapse, |app, idx: i32| { toggle_group_collapse(&mut app, idx as usize); });
-    {
-        // Two args (index + group name) → wired manually (the `on!` macro is single-arg).
-        let app_rc = app.clone(); let uiw = ui.as_weak();
-        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
-        ui.on_add_to_group(move |idx, group| {
-            add_to_group(&mut app_rc.borrow_mut(), idx as usize, group.as_str());
-            app_rc.borrow_mut().rebuild_hotkeys();
-            if let Some(ui) = uiw.upgrade() {
-                refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
-                set_hotkey_rows(&ui, &app_rc.borrow());
-            }
-            save_scene_collection(&app_rc.borrow());
-        });
-    }
     // --- scene collections (#27) ---
     // Manually wired (these swap the whole graph, so they also refresh the
     // collections dropdown via set_collections, which the `on!` macro doesn't).
@@ -1858,10 +2362,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }};
     }
-    on_collection!(on_switch_collection, |app, idx: i32| {
-        let names = scenes::list_collections();
-        if let Some(name) = names.get(idx as usize).cloned() {
-            switch_collection(&mut app, &name);
+    on_collection!(on_switch_collection, |app, name: SharedString| {
+        // Card click sends the collection name; switching to the active one is a
+        // no-op (avoids a needless graph teardown/rebuild and preview flicker).
+        if name.as_str() != app.collection {
+            switch_collection(&mut app, name.as_str());
         }
     });
     on_collection!(on_new_collection, |app| { new_collection(&mut app); });
@@ -1870,6 +2375,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     on_collection!(on_rename_collection, |app, name: SharedString| {
         rename_collection(&mut app, name.as_str());
     });
+    // Search box (#27 UI): re-render the collection cards filtered by the query.
+    // Read-only — no save/teardown, just repopulate the list model.
+    {
+        let app_rc = app.clone();
+        let uiw = ui.as_weak();
+        ui.on_filter_collections(move || {
+            if let Some(ui) = uiw.upgrade() {
+                set_collections(&ui, &app_rc.borrow());
+            }
+        });
+    }
     on!(on_move_up, |app| {
         // Group-aware (#24): a child reorders within its group; a top-level entry
         // (leaf or group) moves above the previous top-level block as a unit.
@@ -1974,9 +2490,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => app.clear_interact(),
         }
     });
-    on!(on_add_source, |app, kind: SharedString| {
-        add_source_kind(&mut app, kind.as_str());
+    // Reload a browser source's page (context-menu "Refresh"). No-op for non-browsers.
+    on!(on_refresh_browser, |app, i: i32| {
+        let a = app.edit_idx();
+        if let Some(it) = app.scenes[a].items.get(i as usize) {
+            if it._source.type_id() == "browser_source" {
+                it._source.refresh_browser();
+            }
+        }
     });
+    // Add Source — manual (not the `on!` macro) so a "Tip Overlay" add can open the
+    // Tip Jar config (UPI + pairing QR) right after, mirroring the macro's refresh.
+    {
+        let app_rc = app.clone(); let uiw = ui.as_weak();
+        let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
+        ui.on_add_source(move |kind| {
+            let is_tip = kind.as_str() == "tip";
+            { add_source_kind(&mut app_rc.borrow_mut(), kind.as_str()); }
+            app_rc.borrow_mut().rebuild_hotkeys();
+            if let Some(ui) = uiw.upgrade() {
+                refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+                set_hotkey_rows(&ui, &app_rc.borrow());
+                if is_tip { view::populate_tip(&ui); }
+            }
+            save_scene_collection(&app_rc.borrow());
+        });
+    }
+    // Tip Jar: re-open the config (UPI + pairing QR) for an existing Tip Overlay.
+    {
+        let uiw = ui.as_weak();
+        ui.on_open_tip_config(move || {
+            if let Some(ui) = uiw.upgrade() { view::populate_tip(&ui); }
+        });
+    }
+    // Tip Jar: save the UPI id + sound toggle and relaunch the server so the new UPI
+    // takes effect (the sidecar reads config from its environment at launch).
+    {
+        let uiw = ui.as_weak();
+        ui.on_tip_apply(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let mut s = load_settings();
+            s.tip_upi = ui.get_tip_upi().to_string();
+            s.tip_sound = ui.get_tip_sound();
+            if s.tip_token.trim().is_empty() { s.tip_token = tip::gen_token(); }
+            // Relaunch keeps the same port when it's still free (the server just freed
+            // it); persist whatever it resolves to.
+            match tip::restart(&s.tip_token, &s.tip_upi, s.tip_port) {
+                Ok(p) => s.tip_port = p,
+                Err(e) => eprintln!("tip server: {e}"),
+            }
+            save_settings(&s);
+            ui.set_show_tip_config(false);
+        });
+    }
+    // FramDrop Pro (#40 Phase 2): "Sign in with Google". The flow blocks (browser +
+    // network), so run it off-thread and marshal the result back to the UI via the
+    // Slint event loop. Persists the session + entitlement on success.
+    {
+        let uiw = ui.as_weak();
+        ui.on_sign_in_google(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            if ui.get_account_signing_in() { return; } // already in progress
+            ui.set_account_status(SharedString::from(""));
+            ui.set_account_signing_in(true);
+            let uiw2 = ui.as_weak();
+            std::thread::spawn(move || {
+                let result = auth::sign_in();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let ui = match uiw2.upgrade() { Some(u) => u, None => return };
+                    ui.set_account_signing_in(false);
+                    match result {
+                        Ok(acc) => {
+                            let mut s = load_settings();
+                            s.account_email = acc.email.clone();
+                            s.account_uid = acc.uid.clone();
+                            s.account_refresh_token = acc.refresh_token.clone();
+                            s.account_pro = acc.pro;
+                            save_settings(&s);
+                            ui.set_account_email(SharedString::from(acc.email.as_str()));
+                            ui.set_account_uid(SharedString::from(acc.uid.as_str()));
+                            ui.set_account_pro(acc.pro);
+                        }
+                        Err(e) => ui.set_account_status(SharedString::from(e.as_str())),
+                    }
+                });
+            });
+        });
+    }
+    // Sign out: clear the persisted session (a client-side flag, so this is the whole
+    // of it — there's no server state to revoke for the advisory entitlement).
+    {
+        let uiw = ui.as_weak();
+        ui.on_sign_out_account(move || {
+            let ui = match uiw.upgrade() { Some(u) => u, None => return };
+            let mut s = load_settings();
+            s.account_email.clear();
+            s.account_uid.clear();
+            s.account_refresh_token.clear();
+            s.account_pro = false;
+            save_settings(&s);
+            ui.set_account_email(SharedString::from(""));
+            ui.set_account_uid(SharedString::from(""));
+            ui.set_account_pro(false);
+            ui.set_account_status(SharedString::from(""));
+        });
+    }
     // Categorized "Add Source" picker (replaces the old inline dropdown).
     {
         let app_rc = app.clone(); let uiw = ui.as_weak();
@@ -2043,7 +2661,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_confirm_add(move || {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             let sel = app_rc.borrow().add_selected.clone();
+            let mut is_tip = false;
             if let Some(sel) = sel {
+                is_tip = !sel.is_scene && sel.id == "tip";
                 let mut app = app_rc.borrow_mut();
                 if sel.is_scene {
                     add_scene_source(&mut app, &sel.id);
@@ -2053,6 +2673,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ui.set_show_add_source(false);
             refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
+            // A Tip Overlay opens its Tip Jar (UPI id + pairing QR) right after being
+            // added, so you can scan to pair the companion app immediately.
+            if is_tip { view::populate_tip(&ui); }
             save_scene_collection(&app_rc.borrow());
         });
     }
@@ -2069,8 +2692,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let is_recording = app_rc.borrow().recording.is_some();
             if is_recording {
                 if app_rc.borrow().confirm_stop {
-                    app_rc.borrow_mut().pending_stop = Some(PendingStop::Record);
+                    let mut app = app_rc.borrow_mut();
+                    app.pending_start = None;
+                    app.pending_stop = Some(PendingStop::Record);
+                    drop(app);
                     ui.set_confirm_msg("Stop recording?".into());
+                    ui.set_confirm_action("Stop".into());
+                    ui.set_confirm_danger(true);
                     ui.set_show_confirm(true);
                     return;
                 }
@@ -2078,18 +2706,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(rec) = rec { rec.stop(); }
                 app_rc.borrow_mut().record_start = None;
             } else {
+                // Confirm before starting — never begin a recording on an accidental
+                // single click. The actual start runs in `on_confirm_yes`.
                 let mut app = app_rc.borrow_mut();
-                let path = format!("{}/framdrop_rec_{}.{}", app.rec_dir, timestamp(), app.rec_format);
-                let cfg = app.enc.clone();
-                let mask = app.recording_track_mask();
-                match app.engine.start_recording(&path, &cfg, mask) {
-                    Ok(rec) => {
-                        app.recording = Some(rec);
-                        app.record_start = Some(Instant::now());
-                        app.last_rec_bytes = 0;
-                    }
-                    Err(e) => show_toast(&ui, &mut app, &format!("Recording failed: {e}"), true),
-                }
+                app.pending_stop = None;
+                app.pending_start = Some(PendingStart::Record);
+                drop(app);
+                ui.set_confirm_msg("Start recording?".into());
+                ui.set_confirm_action("Start".into());
+                ui.set_confirm_danger(false);
+                ui.set_show_confirm(true);
+                return;
             }
             refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
             save_scene_collection(&app_rc.borrow());
@@ -2101,72 +2728,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sm = scenes_m.clone(); let srm = sources_m.clone(); let am = audio_m.clone();
         ui.on_toggle_stream(move || {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
-            // Stopping with confirm enabled defers to the in-app confirm modal
-            // (handled in `on_confirm_yes`) instead of a native dialog.
+            // Both starting and stopping defer to the in-app confirm modal
+            // (handled in `on_confirm_yes`) instead of a native dialog — and a
+            // stream never goes live on an accidental single click.
             if app_rc.borrow().streaming.is_some() {
                 if app_rc.borrow().confirm_stop {
-                    app_rc.borrow_mut().pending_stop = Some(PendingStop::Stream);
+                    let mut app = app_rc.borrow_mut();
+                    app.pending_start = None;
+                    app.pending_stop = Some(PendingStop::Stream);
+                    drop(app);
                     ui.set_confirm_msg("Stop streaming?".into());
+                    ui.set_confirm_action("Stop".into());
+                    ui.set_confirm_danger(true);
                     ui.set_show_confirm(true);
                     return;
                 }
-            }
-            {
                 let mut app = app_rc.borrow_mut();
-                if app.streaming.is_some() {
-                    if let Some(s) = app.streaming.take() { s.stop(); }
-                    app.stream_start = None;
-                    // A recording started alongside the stream stops with it.
-                    if app.auto_record {
-                        if let Some(r) = app.recording.take() { r.stop(); }
-                        app.record_start = None;
-                    }
-                } else {
-                    let server = ui.get_rtmp_server().to_string();
-                    let key = ui.get_stream_key().to_string();
-                    if key.trim().is_empty() {
-                        ui.set_show_settings(true);
-                    } else {
-                        let cfg = app.enc.clone();
-                        // Primary destination + every enabled extra target (#30): one
-                        // encode, several RTMP outputs.
-                        let mut dests = vec![framdrop_engine::StreamDest {
-                            name: "Primary".into(), server, key,
-                        }];
-                        for t in load_settings().stream_targets.iter()
-                            .filter(|t| t.enabled && !t.key.trim().is_empty() && !t.server.trim().is_empty())
-                        {
-                            dests.push(framdrop_engine::StreamDest {
-                                name: if t.name.trim().is_empty() { t.server.clone() } else { t.name.clone() },
-                                server: t.server.clone(), key: t.key.clone(),
-                            });
-                        }
-                        match app.engine.start_multi_streaming(&dests, &cfg) {
-                            Ok(s) => {
-                                // Warn if a secondary destination didn't start.
-                                let failed: Vec<String> = (1..s.names().len())
-                                    .filter(|&i| !s.started(i))
-                                    .map(|i| s.names()[i].clone()).collect();
-                                if !failed.is_empty() {
-                                    show_toast(&ui, &mut app, &format!("Some destinations didn't start: {}", failed.join(", ")), true);
-                                }
-                                app.streaming = Some(s);
-                                app.stream_start = Some(Instant::now());
-                                app.last_stream_bytes = 0;
-                                // Optionally start a recording at the same time.
-                                if app.auto_record && app.recording.is_none() {
-                                    let path = format!("{}/framdrop_rec_{}.{}", app.rec_dir, timestamp(), app.rec_format);
-                                    let mask = app.recording_track_mask();
-                                    match app.engine.start_recording(&path, &cfg, mask) {
-                                        Ok(r) => { app.recording = Some(r); app.record_start = Some(Instant::now()); app.last_rec_bytes = 0; }
-                                        Err(e) => show_toast(&ui, &mut app, &format!("Recording failed: {e}"), true),
-                                    }
-                                }
-                            }
-                            Err(e) => show_toast(&ui, &mut app, &format!("Stream failed: {e}"), true),
-                        }
-                    }
+                if let Some(s) = app.streaming.take() { s.stop(); }
+                app.stream_start = None;
+                // A recording started alongside the stream stops with it.
+                if app.auto_record {
+                    if let Some(r) = app.recording.take() { r.stop(); }
+                    app.record_start = None;
                 }
+            } else {
+                // No key set → jump straight to Settings (nothing to confirm yet).
+                if ui.get_stream_key().to_string().trim().is_empty() {
+                    ui.set_show_settings(true);
+                    return;
+                }
+                let mut app = app_rc.borrow_mut();
+                app.pending_stop = None;
+                app.pending_start = Some(PendingStart::Stream);
+                drop(app);
+                ui.set_confirm_msg("Start streaming?".into());
+                ui.set_confirm_action("Start".into());
+                ui.set_confirm_danger(false);
+                ui.set_show_confirm(true);
+                return;
             }
             refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
         });
@@ -2181,6 +2780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_confirm_yes(move || {
             let ui = match uiw.upgrade() { Some(u) => u, None => return };
             let pending = app_rc.borrow_mut().pending_stop.take();
+            let pending_start = app_rc.borrow_mut().pending_start.take();
             match pending {
                 Some(PendingStop::Record) => {
                     let rec = app_rc.borrow_mut().recording.take();
@@ -2198,6 +2798,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app_rc.borrow_mut().record_start = None;
                     }
                 }
+                None => {}
+            }
+            // Deferred start (the "Start …?" confirm was accepted).
+            match pending_start {
+                Some(PendingStart::Record) => begin_recording(&mut app_rc.borrow_mut(), &ui),
+                Some(PendingStart::Stream) => begin_streaming(&mut app_rc.borrow_mut(), &ui),
                 None => {}
             }
             refresh(&ui, &sm, &srm, &am, &app_rc.borrow());
@@ -2404,6 +3010,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut app = app_rc.borrow_mut();
             let a = app.edit_idx(); let s = app.selected;
             if s >= app.scenes[a].items.len() { return; }
+            // A Tip Overlay's "properties" is its Tip Jar (UPI id + pairing QR), not the
+            // raw browser-source URL form — so Properties / double-click re-opens the QR
+            // (the same panel that pops up when you first add it).
+            if app.scenes[a].items[s].name.starts_with(TIP_SOURCE_PREFIX) {
+                drop(app);
+                view::populate_tip(&ui);
+                return;
+            }
             let src = app.scenes[a].items[s]._source;
             populate_props(&ui, &mut app, src, &fm);
         });
@@ -2921,9 +3535,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 save_scene_collection(&app);
                             }
                         } else if !had_op {
-                            // Ctrl+Z arrived but the stack was empty — tell the user so
-                            // (confirms the shortcut is wired; the op just wasn't recorded).
-                            if let Ok(mut app) = app_rc.try_borrow_mut() {
+                            // Stack empty: a deleted scene collection takes priority over
+                            // "nothing to undo" — restore the most recent one (it survives
+                            // the collection switch that cleared the per-collection stack).
+                            let restored = match app_rc.try_borrow_mut() {
+                                Ok(mut app) if !app.deleted_collections.is_empty() => {
+                                    restore_deleted_collection(&mut app)
+                                }
+                                _ => None,
+                            };
+                            if let Some(name) = restored {
+                                if let Ok(app) = app_rc.try_borrow() {
+                                    refresh(&ui, &sm, &srm, &am, &app);
+                                    set_hotkey_rows(&ui, &app);
+                                    set_collections(&ui, &app);
+                                }
+                                if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                    app.rebuild_hotkeys();
+                                    show_toast(&ui, &mut app, &format!("Restored collection '{name}'"), false);
+                                }
+                            } else if let Ok(mut app) = app_rc.try_borrow_mut() {
+                                // Ctrl+Z arrived but nothing was recorded — confirm the
+                                // shortcut is wired (the op just wasn't recordable).
                                 show_toast(&ui, &mut app, "Nothing to undo", false);
                             }
                         }
@@ -3161,10 +3794,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let app_rc = app_rc.clone();
                 let uiw = ui.as_weak();
+                let main_hwnd = hwnd; // top-level HWND (Copy raw ptr) — for IsIconic checks
                 let mut last = (i32::MIN, i32::MIN, 0i32, 0i32);
                 let mut last_pre = (i32::MIN, i32::MIN, 0i32, 0i32);
                 let mut last_vis: Option<bool> = None;
                 let mut last_vis_pre: Option<bool> = None;
+                let mut last_en: Option<bool> = None;
+                let mut last_en_pre: Option<bool> = None;
                 let mut last_studio: Option<bool> = None;
                 geo_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
                     let ui = match uiw.upgrade() { Some(u) => u, None => return };
@@ -3234,15 +3870,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Visibility (Win32 airspace): hide whichever pane a modal overlaps;
                     // the preview pane only exists in studio mode.
+                    // HWND visibility tracks airspace (hide whichever pane a modal
+                    // overlaps); the obs_display's *enabled* state additionally gates GPU
+                    // work. A hidden-but-enabled display keeps re-compositing the preview
+                    // into an invisible surface — pure wasted GPU — so we disable it when
+                    // off-screen for any reason: under a modal, the studio PREVIEW pane
+                    // while studio mode is off, or whenever the whole window is minimized
+                    // (e.g. tucked in the taskbar mid-stream). Disabling just freezes the
+                    // last frame (the render loop skips it), so there's no flicker.
+                    let minimized = gpu_preview::is_window_minimized(main_hwnd);
                     let vis_pgm = !occluded;
                     if last_vis != Some(vis_pgm) {
                         if let Some(w) = &app.preview_win { w.set_visible(vis_pgm); }
                         last_vis = Some(vis_pgm);
                     }
+                    let en_pgm = vis_pgm && !minimized;
+                    if last_en != Some(en_pgm) {
+                        if let Some(p) = &app.preview { p.set_enabled(en_pgm); }
+                        last_en = Some(en_pgm);
+                    }
                     let vis_pre = studio && !occluded;
                     if last_vis_pre != Some(vis_pre) {
                         if let Some(w) = &app.preview_pre_win { w.set_visible(vis_pre); }
                         last_vis_pre = Some(vis_pre);
+                    }
+                    let en_pre = vis_pre && !minimized;
+                    if last_en_pre != Some(en_pre) {
+                        if let Some(p) = &app.preview_pre { p.set_enabled(en_pre); }
+                        last_en_pre = Some(en_pre);
                     }
                     // Editing target follows studio mode: the preview pane is editable in
                     // studio mode, the program pane otherwise.
@@ -3321,6 +3976,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         a.preview_pre.take(); a.preview_pre_win.take();
         a.streaming.take(); a.recording.take(); a.tap.take();
     }
+    tip::stop(); // kill the bundled UPI tip server sidecar, if it was launched (#40)
     Ok(())
 }
 

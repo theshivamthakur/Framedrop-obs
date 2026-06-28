@@ -375,6 +375,23 @@ impl Source {
         }
         out
     }
+
+    /// Reload a browser source by invoking its "refreshnocache" property button — the
+    /// same action obs-browser exposes in its Properties dialog. No-op for any source
+    /// that doesn't expose that button (i.e. anything but a browser source).
+    pub fn refresh_browser(&self) {
+        unsafe {
+            let props = obs::obs_source_properties(self.0);
+            if props.is_null() {
+                return;
+            }
+            let prop = obs::obs_properties_get(props, cstr("refreshnocache").as_ptr());
+            if !prop.is_null() {
+                obs::obs_property_button_clicked(prop, self.0 as *mut c_void);
+            }
+            obs::obs_properties_destroy(props);
+        }
+    }
 }
 
 /// A filter captured for persistence: its type id, display name, and the full
@@ -812,6 +829,18 @@ pub fn available_video_encoders() -> Vec<(String, String)> {
     out
 }
 
+/// A per-user, writable directory for libobs module config — most importantly the
+/// obs-browser CEF disk cache. Created if missing. `%APPDATA%\FramDrop\obs` on
+/// Windows; `None` (→ libobs default / NULL) when the var is unset or unwritable, so
+/// startup still proceeds. Without this the cache lands next to the exe and fails
+/// when that's read-only (Program Files), blanking every browser source.
+fn module_config_dir() -> Option<String> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+    let dir = std::path::Path::new(&base).join("FramDrop").join("obs");
+    std::fs::create_dir_all(&dir).ok()?;
+    dir.to_str().map(|s| s.to_string())
+}
+
 /// The libobs engine. One instance at a time; tears down on drop.
 pub struct Engine {
     tracked: RefCell<Vec<*mut obs::obs_source_t>>,
@@ -826,7 +855,20 @@ impl Engine {
     pub fn new(cfg: &VideoConfig) -> Result<Engine, String> {
         unsafe {
             let locale = cstr("en-US");
-            if !obs::obs_startup(locale.as_ptr(), std::ptr::null(), std::ptr::null_mut()) {
+            // obs-browser (CEF) stores its disk cache / GPUCache under
+            // obs_module_config_path(). Passing NULL here makes that resolve relative
+            // to the working directory (…\bin\64bit\obs-browser\), which is read-only
+            // in an installed build under Program Files — CEF then can't create its
+            // cache and every browser source renders blank. (It works from the dev run
+            // script only because that launches out of a writable tree.) Point libobs
+            // at a per-user writable dir so browser sources render in installed builds.
+            let module_config = module_config_dir();
+            let module_config_c = module_config
+                .as_deref()
+                .and_then(|p| std::ffi::CString::new(p).ok());
+            let module_config_ptr =
+                module_config_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            if !obs::obs_startup(locale.as_ptr(), module_config_ptr, std::ptr::null_mut()) {
                 return Err("obs_startup failed".into());
             }
 
@@ -2592,6 +2634,16 @@ impl Preview {
     /// Resize the preview surface (call when the host window region changes).
     pub fn resize(&self, cx: u32, cy: u32) {
         unsafe { obs::obs_display_resize(self.display, cx, cy) };
+    }
+
+    /// Enable/disable rendering of this display. A disabled obs_display is skipped
+    /// entirely by the render loop (zero GPU), unlike merely hiding its window —
+    /// the draw callback (and `obs_render_main_texture`) keeps running for a hidden
+    /// but enabled display. We disable whenever the pane isn't actually on screen
+    /// (studio PREVIEW pane while studio mode is off; either pane under a modal), so
+    /// the live preview doesn't burn GPU re-compositing into an invisible surface.
+    pub fn set_enabled(&self, enabled: bool) {
+        unsafe { obs::obs_display_set_enabled(self.display, enabled) };
     }
 }
 

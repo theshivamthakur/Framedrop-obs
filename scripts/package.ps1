@@ -22,7 +22,11 @@ param(
     [switch]$Installer,
     [switch]$NoZip,
     [switch]$NoBrowser,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # The UPI tip-server companion crate (#40). Bundled as framedrop-server.exe next
+    # to framdrop.exe so FramDrop can launch it as a sidecar. Defaults to the sibling
+    # layout (…\Documents\tipfolder\framedrop-server); override if yours differs.
+    [string]$TipServerDir = "$(Split-Path -Parent (Split-Path -Parent $PSScriptRoot))\tipfolder\framedrop-server"
 )
 $ErrorActionPreference = "Stop"
 
@@ -51,8 +55,13 @@ if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$Stage\bin\64bit" | Out-Null
 
 # 3. Copy the OBS runtime (bin, obs-plugins, data) excluding debug symbols.
+# /XD obs-browser: skip the CEF runtime *profile* dir (cache, cookies, GPUCache,
+# logs, Local Storage) that the browser source writes into bin\64bit at run time.
+# It's stale dev-session state - CEF recreates it on first launch - so shipping it
+# only bloats the build and leaks dev cookies. The actual browser binaries
+# (libcef.dll, obs-browser*.dll/.exe) live in obs-plugins\64bit and are untouched.
 Write-Host "Copying OBS runtime..."
-robocopy "$Run\bin\64bit"        "$Stage\bin\64bit"        /E /XF *.pdb *.mp4 *.flv *.mkv /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy "$Run\bin\64bit"        "$Stage\bin\64bit"        /E /XF *.pdb *.mp4 *.flv *.mkv /XD "$Run\bin\64bit\obs-browser" /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy "$Run\obs-plugins\64bit" "$Stage\obs-plugins\64bit" /E /XF *.pdb /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy "$Run\data"             "$Stage\data"             /E /XF *.pdb /NFL /NDL /NJH /NJS /NP | Out-Null
 # robocopy exit codes 0-7 are success (1 = files copied); 8+ is an error. Reset so
@@ -69,6 +78,26 @@ Copy-Item "$Deps\*.dll" "$Stage\bin\64bit\" -Force
 Copy-Item $Exe "$Stage\bin\64bit\framdrop.exe" -Force
 Copy-Item "$Run\bin\64bit\obs-ffmpeg-mux.exe"  "$Stage\bin\64bit\" -Force
 Copy-Item "$Run\bin\64bit\obs-nvenc-test.exe"  "$Stage\bin\64bit\" -Force
+
+# 5b. The UPI tip-server sidecar (#40). Built from its own crate and dropped next to
+#     framdrop.exe (FramDrop resolves it as a sibling of its own exe). Optional: warn
+#     and continue if the crate isn't present so the rest of the build still packages.
+if (Test-Path "$TipServerDir\Cargo.toml") {
+    if (-not $SkipBuild) {
+        Write-Host "Building tip server ($TipServerDir)..."
+        & "$env:USERPROFILE\.cargo\bin\cargo.exe" build --release --manifest-path "$TipServerDir\Cargo.toml"
+        if ($LASTEXITCODE -ne 0) { throw "tip-server build failed" }
+    }
+    $TipExe = "$TipServerDir\target\release\framedrop-server.exe"
+    if (Test-Path $TipExe) {
+        Copy-Item $TipExe "$Stage\bin\64bit\framedrop-server.exe" -Force
+        Write-Host "Bundled tip server -> bin\64bit\framedrop-server.exe"
+    } else {
+        Write-Warning "framedrop-server.exe not found at $TipExe; tip overlay will be unavailable in this build."
+    }
+} else {
+    Write-Warning "Tip-server crate not found at $TipServerDir; skipping (pass -TipServerDir to set it). Tip overlay will be unavailable."
+}
 
 # 6. Optionally drop the CEF / browser-source runtime to slim the build.
 if ($NoBrowser) {

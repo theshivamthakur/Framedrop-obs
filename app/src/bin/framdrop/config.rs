@@ -74,6 +74,26 @@ pub(crate) struct Settings {
     // Extra multistream destinations (#30) beyond the primary (rtmp_server/key).
     // Stored here in %APPDATA% (never the repo). Empty by default = single-stream.
     pub(crate) stream_targets: Vec<SavedStreamTarget>,
+    // UPI tip integration (#40): the streamer's UPI id (shown on the overlay / passed
+    // to the tip server), the pairing token the companion app must send (generated
+    // once, kept stable so re-pairing isn't needed), and the alert-sound toggle.
+    pub(crate) tip_upi: String,
+    pub(crate) tip_token: String,
+    #[serde(default = "yes")]
+    pub(crate) tip_sound: bool,
+    // The port the tip server actually bound to. 0 = "not chosen yet / use the
+    // default 8081". Persisted so the overlay URL + pairing QR stay stable across
+    // restarts; if the saved port is taken on launch, a new free one is chosen.
+    #[serde(default)]
+    pub(crate) tip_port: u16,
+    // FramDrop Pro sign-in (#40 Phase 2): the signed-in Google account email, the
+    // Firebase refresh token (keeps the session across restarts), and the last-known
+    // Pro entitlement. Empty = signed out. NOTE: advisory only — a client-side flag is
+    // bypassable in an open-source build; real enforcement is server-side later.
+    pub(crate) account_email: String,
+    pub(crate) account_uid: String,
+    pub(crate) account_refresh_token: String,
+    pub(crate) account_pro: bool,
 }
 
 /// One additional multistream RTMP destination (#30): a friendly name, the RTMP
@@ -118,6 +138,14 @@ impl Default for Settings {
             hotkey_binds: Vec::new(),
             active_collection: "Default".to_string(),
             stream_targets: Vec::new(),
+            tip_upi: String::new(),
+            tip_token: String::new(),
+            tip_sound: true,
+            tip_port: 0,
+            account_email: String::new(),
+            account_uid: String::new(),
+            account_refresh_token: String::new(),
+            account_pro: false,
         }
     }
 }
@@ -277,6 +305,11 @@ pub(crate) fn settings_to_ui(ui: &AppWindow, s: &Settings) {
     ui.set_channels_index(s.channels_index);
     ui.set_auto_record_with_stream(s.auto_record_with_stream);
     ui.set_confirm_before_stop(s.confirm_before_stop);
+    // Pro account (#40 Phase 2): seed the Account tab from the persisted session; a
+    // background refresh on startup revalidates `account_pro` against Firestore.
+    ui.set_account_email(SharedString::from(s.account_email.as_str()));
+    ui.set_account_uid(SharedString::from(s.account_uid.as_str()));
+    ui.set_account_pro(s.account_pro);
     let (bw, bh) = s.base_res();
     ui.set_canvas_w(bw as f32);
     ui.set_canvas_h(bh as f32);
@@ -318,5 +351,17 @@ pub(crate) fn settings_from_ui(ui: &AppWindow) -> Settings {
         // Multistream destinations are edited via their own add/remove/edit callbacks
         // (persisted immediately), so preserve the on-disk list through a settings save.
         stream_targets: load_settings().stream_targets,
+        // Tip Jar (#40) is edited via its own config modal (persisted on apply), so
+        // preserve the on-disk values through an unrelated settings save.
+        tip_upi: load_settings().tip_upi,
+        tip_token: load_settings().tip_token,
+        tip_sound: load_settings().tip_sound,
+        tip_port: load_settings().tip_port,
+        // Pro account (#40 Phase 2) is managed by its own sign-in/out flow; preserve
+        // the on-disk session through an unrelated settings save.
+        account_email: load_settings().account_email,
+        account_uid: load_settings().account_uid,
+        account_refresh_token: load_settings().account_refresh_token,
+        account_pro: load_settings().account_pro,
     }
 }

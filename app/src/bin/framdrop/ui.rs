@@ -25,7 +25,7 @@ slint::slint! {
     // collapsed group fold away); a hidden row has slot < 0. The model index still
     // maps 1:1 to a row (callbacks use it), but the y-position uses `slot`.
     export struct SourceRow { name: string, visible: bool, locked: bool, selected: bool, browser: bool,
-        is-group: bool, child: bool, collapsed: bool, slot: int }
+        tip: bool, is-group: bool, child: bool, collapsed: bool, slot: int, marked: bool }
     export struct AudioRow { name: string, muted: bool, volume: float, idx: int }
     // A row in the Hotkeys settings list: either a section header (header == true,
     // `label` is the group name) or a binding (id is the hotkey id, `combo` its key).
@@ -38,6 +38,10 @@ slint::slint! {
     export struct StreamTargetRow { name: string, server: string, key: string, enabled: bool }
     // kind: 0=float, 1=int, 2=bool, 3=list
     export struct PropRow { key: string, label: string, kind: int, value: float, min: float, max: float, step: float, options: [string], suffix: string, value-text: string }
+    // A scene-collection card (#27 UI): `summary` is the pre-formatted
+    // "N Scenes • M Sources" line; `scenes` drives the empty-collection warning;
+    // `active` marks the loaded collection (green accent + dot).
+    export struct CollectionRow { name: string, scenes: int, summary: string, active: bool }
 
     component Divider inherits Rectangle { background: Theme.border-panel; }
 
@@ -214,11 +218,18 @@ slint::slint! {
         // black out the live preview. The source context menu DOES pop up at the cursor
         // and can extend over the preview, so it must hide the child window or its top
         // items (Properties/Filters/Crop) render behind the preview.
+        // Full-window modals must black out the live preview (they sit over its
+        // airspace). The source context menu is NOT here: it's capped + scrolled to
+        // stay strictly below the preview pane, so it never enters that airspace and
+        // the preview can keep running live behind it.
         out property <bool> preview-occluded:
             root.show-props || root.show-filter-props || root.show-add-filter
             || root.show-confirm || root.show_settings
             || root.show-add-audio || root.show-add-source || root.show-rename
-            || root.show-crop || root.show-src-menu;
+            || root.show-src-rename
+            || root.show-collection-rename
+            || root.show-tip-config
+            || root.show-crop;
 
         callback switch-scene(int);
         callback add-scene();
@@ -226,9 +237,12 @@ slint::slint! {
         callback duplicate-scene(int);
         callback duplicate-source(int);
         // Scene collections (#27): named scene/audio graphs, switchable at runtime.
-        in property <[string]> collections;
+        in property <[CollectionRow]> collections-info;
+        in property <string> active-collection;
         in-out property <int> collection-index: 0;
-        callback switch-collection(int);
+        in-out property <string> collection-search;
+        callback switch-collection(string);
+        callback filter-collections();
         callback new-collection();
         callback duplicate-collection();
         callback delete-collection();
@@ -240,7 +254,15 @@ slint::slint! {
         in-out property <bool> show-rename: false;
         in-out property <string> rename-text;
         property <int> rename-idx: -1;
+        // Source rename (in-app modal). Separate state from scene rename so the two
+        // never collide; `src-rename-idx` is the item index in the edited scene.
+        callback rename-source(int, string);
+        in-out property <bool> show-src-rename: false;
+        in-out property <string> src-rename-text;
+        property <int> src-rename-idx: -1;
         callback select-source(int);
+        // Single click on a source row (selects; a fast second click opens Properties).
+        callback source-row-clicked(int);
         callback toggle-source-visible(int);
         callback toggle-source-lock(int);
         callback delete-source(int);
@@ -257,25 +279,54 @@ slint::slint! {
         // remove a child from its group, and toggle a group's collapse state.
         callback group-source(int);
         callback ungroup-source(int);
-        callback add-to-group(int, string);
         callback remove-from-group(int);
         callback toggle-group-collapse(int);
+        // Multi-select grouping (#24): Ctrl-click toggles a row's mark; group-marked
+        // collects the marked rows (new group, or adds them to a single marked group).
+        callback toggle-mark(int);
+        callback group-marked();
         // Context-menu state for the right-clicked source.
         property <bool> src-menu-is-group: false;
         property <bool> src-menu-is-child: false;
-        in property <[string]> src-menu-groups;
+        // Multi-select summary for the menu: count of marked top-level leaves, and the
+        // name of the single marked group when adding-to-existing applies (else "").
+        in property <int> marked-count: 0;
+        in property <string> marked-group: "";
         // Themed right-click context menu on a source row (#19). A custom in-app
         // overlay (not a native menu) so it matches the theme and its callbacks fire
         // reliably. Opened from the row's TouchArea on a right press, at the cursor.
         in-out property <bool> show-src-menu: false;
         property <int> src-menu-index: -1;
+        // Name of the right-clicked source (seeds the Rename modal).
+        property <string> src-menu-name;
         // Whether the right-clicked source is a browser (gates the Interact item).
         property <bool> src-menu-is-browser: false;
+        // Whether the right-clicked source is a Tip Overlay (gates "Tip Settings").
+        property <bool> src-menu-is-tip: false;
         property <length> src-menu-x;
         property <length> src-menu-y;
         // Source interaction (OBS's "Interact") for browser sources.
         callback toggle-interact();
         in property <bool> interacting;
+        // Reload a browser source's page (OBS's "Refresh" / refreshnocache).
+        callback refresh-browser(int);
+        // UPI Tip Jar (#40): config modal for the tip overlay — UPI id, alert sound,
+        // and the pairing QR (PC LAN URL + token) the companion app scans.
+        callback open-tip-config();
+        callback tip-apply();
+        in-out property <bool> show-tip-config: false;
+        in-out property <string> tip-upi;
+        in-out property <bool> tip-sound: true;
+        in property <image> tip-qr;
+        in property <string> tip-pair;
+        // FramDrop Pro (#40 Phase 2): Google sign-in + Firebase entitlement badge.
+        callback sign-in-google();
+        callback sign-out-account();
+        in property <string> account-email;
+        in property <string> account-uid;    // Firebase UID (shown so users can create their Firestore doc)
+        in property <bool> account-pro: false;
+        in property <bool> account-signing-in: false;
+        in property <string> account-status; // last error/info line for the Account tab
         // Source crop (OBS's crop): trim source edges in source pixels.
         callback open-crop();
         callback confirm-crop(string, string, string, string); // l, t, r, b
@@ -427,6 +478,10 @@ slint::slint! {
         // event loop / hide behind the window). `confirm-yes` runs the action.
         in-out property <bool> show-confirm: false;
         in property <string> confirm-msg;
+        // Confirm button label ("Stop" / "Start") + whether to style it as the
+        // red destructive action (true) or the green go-ahead action (false).
+        in property <string> confirm-action: "Stop";
+        in property <bool> confirm-danger: true;
         callback confirm-yes();
 
         in-out property <bool> show_settings: false;
@@ -537,14 +592,64 @@ slint::slint! {
                             IconBtn { cmds: "M12 5V19 M5 12H19"; c: Theme.emerald-main; clicked => { root.new-collection(); } }
                             IconBtn { cmds: "M9 9h10v10H9z M5 15H4V5h10v1"; clicked => { root.duplicate-collection(); } }
                             IconBtn { cmds: "M4 20h4l10-10-4-4-10 10z M14 6l4 4";
-                                clicked => { root.collection-rename-text = root.collections[root.collection-index]; root.show-collection-rename = true; } }
+                                clicked => { root.collection-rename-text = root.active-collection; root.show-collection-rename = true; } }
                             IconBtn { cmds: "M4 7h16 M9 7V5h6v2 M6 7l1 13h10l1-13"; c: #c0656e; clicked => { root.delete-collection(); } }
                         }
-                        Rectangle { height: 4px; }
-                        ComboBox {
-                            model: root.collections;
-                            current-index <=> root.collection-index;
-                            selected => { root.switch-collection(self.current-index); }
+                        Rectangle { height: 6px; }
+                        // Search box: filters the card list by name. Filtering happens
+                        // Rust-side (Slint 1.16 has no string.contains) on `edited`.
+                        Rectangle {
+                            height: 32px; border-radius: 6px; background: Theme.bg-base;
+                            border-width: 1px; border-color: Theme.border-panel;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 8px; spacing: 8px;
+                                Ico { y: (parent.height - 16px)/2; commands: "M11 4a7 7 0 100 14 7 7 0 000-14z M20 20l-4-4"; c: Theme.text-muted; }
+                                search-in := LineEdit {
+                                    placeholder-text: "Search collections...";
+                                    text <=> root.collection-search;
+                                    edited => { root.filter-collections(); }
+                                }
+                            }
+                        }
+                        Rectangle { height: 8px; }
+                        // Collection cards: icon + name (+ active dot / empty warning) +
+                        // "N Scenes • M Sources". Active card gets the green accent.
+                        for c[i] in root.collections-info : Rectangle {
+                            height: 54px; border-radius: 6px;
+                            background: c.active ? Theme.active-item : (ccard-ta.has-hover ? Theme.bg-row : transparent);
+                            Rectangle { x: 0; width: 3px; height: parent.height - 12px; y: 6px;
+                                border-radius: 1.5px; background: c.active ? Theme.emerald-main : transparent; }
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; spacing: 10px;
+                                Rectangle {
+                                    width: 38px; height: 38px; y: (parent.height - 38px)/2;
+                                    border-radius: 9px; background: Theme.bg-card;
+                                    Ico { commands: "M3 5h18v11H3z M9 20h6 M12 16v4";
+                                        c: c.active ? Theme.emerald-main : Theme.text-muted; }
+                                }
+                                VerticalLayout {
+                                    alignment: center; spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 7px; alignment: start;
+                                        Text { text: c.name; color: Theme.text-main; font-size: 13px;
+                                            font-weight: 600; vertical-alignment: center; overflow: elide; }
+                                        if c.active : Rectangle { width: 8px; height: 8px; border-radius: 4px;
+                                            y: (parent.height - 8px)/2; background: Theme.emerald-main; }
+                                        if c.scenes == 0 : Ico { width: 15px; height: 15px;
+                                            commands: "M12 4L3 19h18z M12 10v4 M12 17h.01"; c: #e0a060; }
+                                    }
+                                    Text { text: c.summary;
+                                        color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            ccard-ta := TouchArea {
+                                clicked => { root.switch-collection(c.name); }
+                                double-clicked => {
+                                    root.collection-rename-text = c.name;
+                                    root.show-collection-rename = true;
+                                }
+                            }
                         }
                         Rectangle { height: 8px; }
                         Divider { height: 1px; }
@@ -801,37 +906,54 @@ slint::slint! {
                                     x: 0;
                                     y: src.slot * srcbox.pitch - srcbox.scroll-y + (i == srcbox.drag-index ? srcbox.drag-dy : 0px);
                                     border-radius: 3px;
-                                    border-width: i == srcbox.drag-index ? 1px : 0px;
+                                    // Emerald outline for the row being dragged or marked for multi-select.
+                                    border-width: (i == srcbox.drag-index || src.marked) ? 1px : 0px;
                                     border-color: Theme.emerald-main;
-                                    background: src.selected ? #173a30 : (src.is-group ? Theme.bg-card : (src.visible ? Theme.bg-row : transparent));
+                                    background: src.selected ? #173a30 : (src.marked ? #122e28 : (src.is-group ? Theme.bg-card : (src.visible ? Theme.bg-row : transparent)));
                                     // Drag/select sits behind; icon buttons (on top) capture their own clicks.
                                     drag-ta := TouchArea {
                                         property <length> py;
+                                        // True while the current left-press is a Ctrl-click (toggles a mark
+                                        // for multi-select instead of selecting/dragging). Reset each press.
+                                        property <bool> ctrl-click;
                                         mouse-cursor: grab;
                                         pointer-event(e) => {
                                             // Right press → open the themed context menu at the cursor.
                                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                                root.select-source(i);
+                                                // Right-clicking an already-marked row keeps the multi-select
+                                                // set (so "Group Selected" stays available); right-clicking an
+                                                // unmarked row makes a fresh single selection.
+                                                if (!src.marked) { root.select-source(i); }
                                                 root.src-menu-index = i;
+                                                root.src-menu-name = src.name;
                                                 root.src-menu-is-browser = src.browser;
+                                                root.src-menu-is-tip = src.tip;
                                                 root.src-menu-is-group = src.is-group;
                                                 root.src-menu-is-child = src.child;
                                                 root.src-menu-x = self.absolute-position.x + self.mouse-x;
                                                 root.src-menu-y = self.absolute-position.y + self.mouse-y;
                                                 root.show-src-menu = true;
                                             } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                                srcbox.drag-index = i; self.py = self.mouse-y;
+                                                self.ctrl-click = e.modifiers.control;
+                                                if (e.modifiers.control) {
+                                                    root.toggle-mark(i); // Ctrl-click: add/remove from selection
+                                                } else {
+                                                    srcbox.drag-index = i; self.py = self.mouse-y;
+                                                }
                                             }
                                             if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                                if (srcbox.drag-index == i) {
+                                                if (!self.ctrl-click && srcbox.drag-index == i) {
                                                     root.reorder-source(i, srcbox.drag-dy / srcbox.pitch);
                                                 }
                                                 srcbox.drag-index = -1;
                                                 srcbox.drag-dy = 0px;
                                             }
                                         }
-                                        moved => { if (srcbox.drag-index == i) { srcbox.drag-dy = self.mouse-y - self.py; } }
-                                        clicked => { root.select-source(i); }
+                                        moved => { if (!self.ctrl-click && srcbox.drag-index == i) { srcbox.drag-dy = self.mouse-y - self.py; } }
+                                        // Plain click selects; a fast second click on the same row opens
+                                        // Properties (double-click detected in Rust). Ctrl-click is handled
+                                        // in pointer-event above and must not also select.
+                                        clicked => { if (!self.ctrl-click) { root.source-row-clicked(i); } }
                                     }
                                     HorizontalLayout {
                                         // Indent grouped children so the hierarchy reads at a glance.
@@ -1074,8 +1196,8 @@ slint::slint! {
                             TouchArea { clicked => { root.show-confirm = false; } }
                         }
                         Rectangle {
-                            border-radius: 3px; background: #c0392b; horizontal-stretch: 1;
-                            Text { text: "Stop"; color: Theme.text-main; font-weight: 700; font-size: 12px; letter-spacing: 1px; }
+                            border-radius: 3px; background: root.confirm-danger ? #c0392b : Theme.emerald-main; horizontal-stretch: 1;
+                            Text { text: root.confirm-action; color: root.confirm-danger ? Theme.text-main : #000; font-weight: 700; font-size: 12px; letter-spacing: 1px; }
                             TouchArea { clicked => { root.show-confirm = false; root.confirm-yes(); } }
                         }
                     }
@@ -1171,6 +1293,81 @@ slint::slint! {
                             width: 90px; height: 36px; border-radius: 6px; background: Theme.emerald-main;
                             Text { text: "Save"; color: #000; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { clicked => { root.rename-scene(root.rename-idx, root.rename-text); root.show-rename = false; } }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===================== RENAME SOURCE MODAL =====================
+        if root.show-src-rename : Rectangle {
+            width: parent.width; height: parent.height; background: #000000cc;
+            TouchArea {}
+            Rectangle {
+                width: 380px; height: 180px; background: Theme.bg-panel;
+                border-width: 1px; border-color: Theme.border-panel; border-radius: 8px;
+                VerticalLayout {
+                    padding: 20px; spacing: 14px;
+                    Text { text: "RENAME SOURCE"; color: Theme.text-main; font-size: 12px; font-weight: 700; letter-spacing: 1px; }
+                    LineEdit { text <=> root.src-rename-text; placeholder-text: "Source name";
+                        accepted => { root.rename-source(root.src-rename-idx, root.src-rename-text); root.show-src-rename = false; } }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 10px; alignment: end;
+                        Rectangle {
+                            width: 90px; height: 36px; border-radius: 6px;
+                            background: srnc.has-hover ? Theme.bg-row : Theme.bg-card;
+                            border-width: 1px; border-color: Theme.border-panel;
+                            Text { text: "Cancel"; color: Theme.text-main; horizontal-alignment: center; vertical-alignment: center; }
+                            srnc := TouchArea { clicked => { root.show-src-rename = false; } }
+                        }
+                        Rectangle {
+                            width: 90px; height: 36px; border-radius: 6px; background: Theme.emerald-main;
+                            Text { text: "Save"; color: #000; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.rename-source(root.src-rename-idx, root.src-rename-text); root.show-src-rename = false; } }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===================== TIP JAR CONFIG MODAL (#40) =====================
+        if root.show-tip-config : Rectangle {
+            width: parent.width; height: parent.height; background: #000000cc;
+            TouchArea {}
+            Rectangle {
+                width: 460px; height: 470px; background: Theme.bg-panel;
+                border-width: 1px; border-color: Theme.border-panel; border-radius: 8px;
+                VerticalLayout {
+                    padding: 22px; spacing: 12px;
+                    Text { text: "TIP JAR"; color: Theme.text-main; font-size: 12px; font-weight: 700; letter-spacing: 1px; }
+                    Text { text: "Your UPI ID"; color: Theme.text-muted; font-size: 11px; }
+                    LineEdit { text <=> root.tip-upi; placeholder-text: "name@bank"; }
+                    CheckBox { text: "Play sound on tip"; checked <=> root.tip-sound; }
+                    Text { text: "Pair the companion app — scan this:"; color: Theme.text-muted; font-size: 11px; }
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 168px; height: 168px; background: white; border-radius: 6px;
+                            Image { width: 160px; height: 160px; source: root.tip-qr; image-rendering: pixelated; }
+                        }
+                    }
+                    Text { text: root.tip-pair; color: Theme.text-muted; font-size: 10px;
+                        horizontal-alignment: center; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 10px; alignment: end;
+                        Rectangle {
+                            width: 90px; height: 36px; border-radius: 6px;
+                            background: tipc.has-hover ? Theme.bg-row : Theme.bg-card;
+                            border-width: 1px; border-color: Theme.border-panel;
+                            Text { text: "Close"; color: Theme.text-main; horizontal-alignment: center; vertical-alignment: center; }
+                            tipc := TouchArea { clicked => { root.show-tip-config = false; } }
+                        }
+                        Rectangle {
+                            width: 90px; height: 36px; border-radius: 6px; background: Theme.emerald-main;
+                            Text { text: "Save"; color: #000; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.tip-apply(); } }
                         }
                     }
                 }
@@ -1341,9 +1538,9 @@ slint::slint! {
         // ===================== SOURCE CONTEXT MENU (#19) =====================
         // Themed in-app popup (matches the app theme; replaces the native menu).
         // Opened at the cursor from a source row's right press. The full-window
-        // backdrop dismisses it on an outside click. It pops up inside the sources
-        // panel (below the preview), so it does not overlap the GPU-preview child
-        // window — no preview-occluded handling needed.
+        // backdrop dismisses it on an outside click. It is capped to the space
+        // BELOW the preview pane and scrolls if taller, so it never overlaps the
+        // GPU-preview child window — which is why it's absent from preview-occluded.
         if root.show-src-menu : Rectangle {
             width: parent.width; height: parent.height;
             TouchArea {
@@ -1354,21 +1551,32 @@ slint::slint! {
             }
             Rectangle {
                 width: 196px;
-                height: menucol.preferred-height;
-                // Clamp to >= 6px so the menu (and its top items: Properties / Filters /
-                // Crop) can never clip off the top/left edge near a window border.
+                // Available vertical room below the preview pane. The menu is capped to
+                // this (scrolling when its content is taller) so it can never grow up
+                // into the preview's airspace and get hidden behind the GPU window.
+                property <length> avail: parent.height - (root.pv-y + root.pv-h) - 12px;
+                height: min(menucol.preferred-height, self.avail);
+                // x clamped >= 6px so it can't clip the window's left/right edge; y kept
+                // below the preview's bottom so it always stays clear of the preview.
                 x: max(6px, min(root.src-menu-x, parent.width - self.width - 6px));
-                y: max(6px, min(root.src-menu-y, parent.height - self.height - 6px));
+                y: max(root.pv-y + root.pv-h + 6px, min(root.src-menu-y, parent.height - self.height - 6px));
                 background: Theme.bg-card;
                 border-width: 1px; border-color: Theme.border-panel; border-radius: 7px;
+                clip: true;
                 TouchArea {} // swallow clicks on gaps so the backdrop doesn't close it
-                menucol := VerticalLayout {
+                ScrollView {
+                    menucol := VerticalLayout {
                     padding: 5px; spacing: 1px;
+                    // Rename works for leaves and groups (seeds the modal with the
+                    // current name, taken from the clicked row).
+                    CtxMenuItem { label: "Rename"; chosen => { root.show-src-menu = false; root.src-rename-idx = root.src-menu-index; root.src-rename-text = root.src-menu-name; root.show-src-rename = true; } }
                     // Per-source actions (hidden for a group header, which has no source).
                     if !root.src-menu-is-group : CtxMenuItem { label: "Properties"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-props(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Filters"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-filters(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Crop"; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.open-crop(); } }
                     if !root.src-menu-is-group : CtxMenuItem { label: "Interact"; item-enabled: root.src-menu-is-browser; chosen => { root.show-src-menu = false; root.select-source(root.src-menu-index); root.toggle-interact(); } }
+                    if root.src-menu-is-browser : CtxMenuItem { label: "Refresh"; chosen => { root.show-src-menu = false; root.refresh-browser(root.src-menu-index); } }
+                    if root.src-menu-is-tip : CtxMenuItem { label: "Tip Settings"; chosen => { root.show-src-menu = false; root.open-tip-config(); } }
                     Rectangle { height: 1px; background: Theme.border-panel; }
                     CtxMenuItem { label: "Toggle Visibility"; chosen => { root.show-src-menu = false; root.toggle-source-visible(root.src-menu-index); } }
                     CtxMenuItem { label: "Toggle Lock"; chosen => { root.show-src-menu = false; root.toggle-source-lock(root.src-menu-index); } }
@@ -1384,15 +1592,17 @@ slint::slint! {
                     // Grouping (#24).
                     Rectangle { height: 1px; background: Theme.border-panel; }
                     if root.src-menu-is-group : CtxMenuItem { label: "Ungroup"; chosen => { root.show-src-menu = false; root.ungroup-source(root.src-menu-index); } }
-                    if (!root.src-menu-is-group && !root.src-menu-is-child) : CtxMenuItem { label: "Group"; chosen => { root.show-src-menu = false; root.group-source(root.src-menu-index); } }
-                    if (!root.src-menu-is-group && !root.src-menu-is-child) : VerticalLayout {
-                        spacing: 1px;
-                        for g in root.src-menu-groups : CtxMenuItem { label: "Add to " + g; chosen => { root.show-src-menu = false; root.add-to-group(root.src-menu-index, g); } }
-                    }
+                    // Single-source group (no multi-select active).
+                    if (!root.src-menu-is-group && !root.src-menu-is-child && root.marked-count < 2 && root.marked-group == "") : CtxMenuItem { label: "Group"; chosen => { root.show-src-menu = false; root.group-source(root.src-menu-index); } }
+                    // Multi-select: collect Ctrl-clicked rows into a new group, or add
+                    // them to the one marked group. Reliable single path (#24).
+                    if (root.marked-group == "" && root.marked-count >= 2) : CtxMenuItem { label: "Group Selected (" + root.marked-count + ")"; chosen => { root.show-src-menu = false; root.group-marked(); } }
+                    if (root.marked-group != "" && root.marked-count >= 1) : CtxMenuItem { label: "Add Selected to " + root.marked-group; chosen => { root.show-src-menu = false; root.group-marked(); } }
                     if root.src-menu-is-child : CtxMenuItem { label: "Remove from Group"; chosen => { root.show-src-menu = false; root.remove-from-group(root.src-menu-index); } }
                     // Duplicate (top-level leaves + groups, not children) + remove.
                     if !root.src-menu-is-child : CtxMenuItem { label: "Duplicate"; chosen => { root.show-src-menu = false; root.duplicate-source(root.src-menu-index); } }
                     CtxMenuItem { label: "Remove"; label-color: #c0656e; chosen => { root.show-src-menu = false; root.delete-source(root.src-menu-index); } }
+                    }
                 }
             }
         }
@@ -1625,7 +1835,7 @@ slint::slint! {
                                 Rectangle {
                                     width: 90px; height: 32px; background: Theme.emerald-main; border-radius: 3px;
                                     Text { text: "Apply"; color: #000; font-weight: 700; }
-                                    TouchArea { clicked => { root.apply-props(); } }
+                                    TouchArea { clicked => { root.apply-props(); root.show-props = false; } }
                                 }
                             }
             if root.prop-type == "text_gdiplus" : VerticalLayout {
@@ -1673,7 +1883,7 @@ slint::slint! {
                                 Rectangle {
                                     width: 90px; height: 32px; background: Theme.emerald-main; border-radius: 3px;
                                     Text { text: "Apply"; color: #000; font-weight: 700; }
-                                    TouchArea { clicked => { root.apply-props(); } }
+                                    TouchArea { clicked => { root.apply-props(); root.show-props = false; } }
                                 }
                             }
                             if (root.prop-type == "dshow_input" || root.prop-type == "monitor_capture" || root.prop-type == "window_capture" || root.prop-type == "wasapi_output_capture" || root.prop-type == "wasapi_input_capture" || root.prop-type == "wasapi_process_output_capture" || root.prop-type == "game_capture") : VerticalLayout {
@@ -2022,6 +2232,7 @@ slint::slint! {
                                     { id: "video", label: "Video" },
                                     { id: "audio", label: "Audio" },
                                     { id: "hotkeys", label: "Hotkeys" },
+                                    { id: "account", label: "Account" },
                                 ] : Rectangle {
                                     height: 42px;
                                     background: root.active-settings-tab == tab.id ? Theme.bg-card : (tta.has-hover ? #151515 : transparent);
@@ -2251,11 +2462,12 @@ slint::slint! {
                                             toggled => { root.set-hotkeys-enabled(self.checked); }
                                         }
                                         Text { text: "Nothing is bound by default. Click \"Set\" then press the keys you want. Show/hide and mute hotkeys are added automatically for each source, grouped by scene."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
-                                        ScrollView {
-                                            vertical-stretch: 1;
-                                            VerticalLayout {
-                                                spacing: 4px; alignment: start;
-                                                for row in root.hotkey-rows : hkrow := Rectangle {
+                                        // The whole settings body is already inside a ScrollView; a
+                                        // nested ScrollView here would collapse to ~0px height (its
+                                        // parent is content-sized), so lay the rows out directly.
+                                        VerticalLayout {
+                                            spacing: 4px; alignment: start;
+                                            for row in root.hotkey-rows : hkrow := Rectangle {
                                                     property <bool> listening: !row.header && root.hk-listening == row.id;
                                                     height: row.header ? 28px : 36px;
                                                     background: row.header ? transparent : Theme.bg-card;
@@ -2298,7 +2510,99 @@ slint::slint! {
                                                     }
                                                 }
                                             }
+                                    }
+                                    // ----- ACCOUNT (FramDrop Pro, #40 Phase 2) -----
+                                    if root.active-settings-tab == "account" : VerticalLayout {
+                                        spacing: 14px;
+                                        SettingHead { label: "ACCOUNT"; }
+                                        // Signed-out: a centered login card (Streamlabs-style)
+                                        // with the official branded "Sign in with Google" button.
+                                        if root.account-email == "" : Rectangle {
+                                            height: 250px; border-radius: 10px; background: Theme.bg-card;
+                                            border-width: 1px; border-color: Theme.border-panel;
+                                            VerticalLayout {
+                                                alignment: center; spacing: 8px; padding: 28px;
+                                                HorizontalLayout { alignment: center;
+                                                    Text { text: "Connect your account"; color: Theme.text-main; font-size: 18px; font-weight: 700; } }
+                                                HorizontalLayout { alignment: center;
+                                                    Text { text: "Sign in with Google to link FramDrop. Use the same account in the companion app.";
+                                                        color: Theme.text-muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; } }
+                                                Rectangle { height: 10px; }
+                                                // Official Google "Sign in with Google" button (light, branded).
+                                                HorizontalLayout { alignment: center;
+                                                    Rectangle {
+                                                        width: 240px; height: 40px; border-radius: 4px;
+                                                        background: gbtn.has-hover ? #f7f8f8 : #ffffff;
+                                                        border-width: 1px; border-color: #dadce0;
+                                                        HorizontalLayout {
+                                                            padding-left: 14px; padding-right: 16px; spacing: 12px; alignment: start;
+                                                            // Multicolor Google "G" (4 filled paths, 48x48 viewbox).
+                                                            Rectangle {
+                                                                width: 18px; height: 18px; y: (parent.height - 18px) / 2;
+                                                                Path { width: 18px; height: 18px; viewbox-width: 48; viewbox-height: 48; fill: #FFC107;
+                                                                    commands: "M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"; }
+                                                                Path { width: 18px; height: 18px; viewbox-width: 48; viewbox-height: 48; fill: #FF3D00;
+                                                                    commands: "M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"; }
+                                                                Path { width: 18px; height: 18px; viewbox-width: 48; viewbox-height: 48; fill: #4CAF50;
+                                                                    commands: "M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C31.219 35.091 27.815 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"; }
+                                                                Path { width: 18px; height: 18px; viewbox-width: 48; viewbox-height: 48; fill: #1976D2;
+                                                                    commands: "M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"; }
+                                                            }
+                                                            Text { text: root.account-signing-in ? "Opening browser…" : "Sign in with Google";
+                                                                color: #3c4043; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                                                        }
+                                                        gbtn := TouchArea { mouse-cursor: pointer;
+                                                            clicked => { if (!root.account-signing-in) { root.sign-in-google(); } } }
+                                                    }
+                                                }
+                                                if root.account-signing-in : HorizontalLayout { alignment: center;
+                                                    Text { text: "Waiting for you to finish in the browser…"; color: Theme.text-muted; font-size: 11px; } }
+                                            }
                                         }
+                                        // Signed-in: account email + Pro badge + sign out.
+                                        if root.account-email != "" : VerticalLayout {
+                                            spacing: 10px;
+                                            // Confirmation banner — mirrors the browser "You're signed in" page
+                                            // so the success is unmistakable inside the app too.
+                                            Rectangle {
+                                                height: 44px; border-radius: 8px; background: #14361f;
+                                                border-width: 1px; border-color: Theme.emerald-main;
+                                                HorizontalLayout {
+                                                    padding-left: 14px; padding-right: 14px; spacing: 10px; alignment: start;
+                                                    Rectangle {
+                                                        width: 20px; height: 20px; border-radius: 10px; y: (parent.height - 20px) / 2;
+                                                        background: Theme.emerald-main;
+                                                        Text { text: "✓"; color: #103a1f; font-size: 12px; font-weight: 800;
+                                                            horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                    Text { text: "You're signed in to FramDrop"; color: Theme.emerald-main;
+                                                        font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px; alignment: start;
+                                                Text { text: root.account-email; color: Theme.text-main; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                                                Rectangle {
+                                                    width: 96px; height: 22px; border-radius: 11px;
+                                                    background: root.account-pro ? #14361f : Theme.bg-card;
+                                                    border-width: 1px; border-color: root.account-pro ? Theme.emerald-main : Theme.border-panel;
+                                                    Text { text: root.account-pro ? "PRO • ACTIVE" : "FREE";
+                                                        color: root.account-pro ? Theme.emerald-main : Theme.text-muted;
+                                                        font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                                }
+                                            }
+                                            Text { text: root.account-pro ? "Your Pro features are unlocked on this account." : "No active Pro subscription on this account yet.";
+                                                color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
+                                            Text { text: "UID: " + root.account-uid; color: Theme.text-muted; font-size: 10px; wrap: word-wrap; }
+                                            Rectangle {
+                                                width: 110px; height: 34px; border-radius: 6px;
+                                                background: soa.has-hover ? Theme.bg-row : Theme.bg-card;
+                                                border-width: 1px; border-color: Theme.border-panel;
+                                                Text { text: "Sign out"; color: Theme.text-main; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                                soa := TouchArea { clicked => { root.sign-out-account(); } }
+                                            }
+                                        }
+                                        if root.account-status != "" : Text { text: root.account-status; color: #c0656e; font-size: 11px; wrap: word-wrap; }
                                     }
                                 }
                             }

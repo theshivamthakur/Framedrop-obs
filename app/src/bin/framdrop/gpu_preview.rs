@@ -31,7 +31,9 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104; // Alt-modified keydown (for hotkey chord capture)
 const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYUP: u32 = 0x0105; // Alt-modified keyup (for push-to-talk release)
 const WM_CHAR: u32 = 0x0102;
 const WM_CLOSE: u32 = 0x0010;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
@@ -78,6 +80,16 @@ extern "system" {
     fn GetKeyState(vk: i32) -> i16;
     fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
     fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, w: usize, l: isize) -> isize;
+    fn IsIconic(hwnd: isize) -> i32;
+}
+
+/// True when the given top-level window is minimized. The geo timer uses this to
+/// disable the preview obs_display while minimized — there's nothing on screen to
+/// render, so re-compositing the live scene would just waste GPU (important while
+/// streaming a game with FramDrop tucked away in the taskbar).
+pub fn is_window_minimized(hwnd: *mut c_void) -> bool {
+    let h = hwnd as isize;
+    h != 0 && unsafe { IsIconic(h) != 0 }
 }
 
 /// The main Slint window's original WndProc, saved when we subclass it so Ctrl+Z
@@ -96,11 +108,37 @@ pub fn subclass_main_for_keys(main: *mut c_void) {
         let old = SetWindowLongPtrW(h, GWLP_WNDPROC, main_key_proc as *const () as isize);
         MAIN_OLD_PROC.store(old, Ordering::Release);
     }
+    // Let the LL hook know which window is "ours" so it can defer to this WndProc for
+    // hotkeys while FramDrop is foreground.
+    crate::hotkeys::set_main_hwnd(h);
 }
 
 unsafe extern "system" fn main_key_proc(hwnd: isize, msg: u32, w: usize, l: isize) -> isize {
-    if msg == WM_KEYDOWN && w == 0x5A && (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 {
-        crate::hotkeys::fire_undo();
+    let keydown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let keyup = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if keydown || keyup {
+        let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+        let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+        let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+        // Hotkey rebind ("Set"): capture the chord/key from real window messages, since
+        // the global low-level hook installs-but-never-fires on some systems. Consume the
+        // key so it doesn't leak into the focused Slint UI. No-op when not listening.
+        if keydown && crate::hotkeys::listening() {
+            if crate::hotkeys::capture_from_msg(w as u32, ctrl, shift, alt) {
+                return 0;
+            }
+        }
+        if keydown && w == 0x5A && ctrl {
+            crate::hotkeys::fire_undo();
+        }
+        // Fire bound hotkeys + push-to-talk while FramDrop is foreground (the LL hook
+        // is starved under the app's own render load and only reliably fires in the
+        // background; it defers to this path when we're foreground, so no double-fire).
+        // Skip key-repeat (lParam bit 30) so holding a key doesn't re-toggle.
+        let repeat = (l & 0x4000_0000) != 0;
+        if !(keydown && repeat) {
+            crate::hotkeys::fire_from_msg(w as u32, ctrl, shift, alt, keydown);
+        }
     }
     let old = MAIN_OLD_PROC.load(Ordering::Acquire);
     CallWindowProcW(old, hwnd, msg, w, l)
@@ -251,6 +289,22 @@ pub fn take_drag_commit() -> Option<(usize, f32, f32, f32, f32)> {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: usize, l: isize) -> isize {
+    // The preview pane grabs keyboard focus on click, so bound hotkeys / push-to-talk
+    // must also fire from here (FramDrop is foreground, so the LL hook is deferring to
+    // the window path). Skip while a rebind is listening — that's captured on the main
+    // window. Ctrl+Z and arrow nudges are still handled by the WM_KEYDOWN arm below.
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)
+        && !crate::hotkeys::listening()
+    {
+        let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let repeat = (l & 0x4000_0000) != 0; // lParam bit 30: key was already down
+        if !(down && repeat) {
+            let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+            crate::hotkeys::fire_from_msg(w as u32, ctrl, shift, alt, down);
+        }
+    }
     match msg {
         // obs_display owns the surface — suppress GDI erase to avoid flicker.
         WM_ERASEBKGND => return 1,
