@@ -216,6 +216,25 @@ pub(crate) fn set_hotkey_rows(ui: &AppWindow, app: &App) {
 }
 
 /// Refresh the scene-collections dropdown (#27): the list of collection names on
+/// Fill the Tip Jar config modal (#40) and show it: the streamer's UPI id, the alert
+/// sound toggle, and the pairing QR/text the companion app scans (this PC's LAN URL +
+/// the token it must send). Reads the persisted settings; the token is generated on
+/// first add, so it's expected to be present here.
+pub(crate) fn populate_tip(ui: &AppWindow) {
+    let s = crate::config::load_settings();
+    let ip = crate::tip::lan_ip().unwrap_or_else(|| "this-pc-ip".to_string());
+    let payload = crate::tip::pairing_payload(&ip, &s.tip_token);
+    ui.set_tip_upi(SharedString::from(s.tip_upi.as_str()));
+    ui.set_tip_sound(s.tip_sound);
+    ui.set_tip_pair(SharedString::from(
+        format!("http://{ip}:{}/   •   token {}", crate::tip::port(), s.tip_token).as_str(),
+    ));
+    if let Some(img) = crate::tip::qr_image(&payload) {
+        ui.set_tip_qr(img);
+    }
+    ui.set_show_tip_config(true);
+}
+
 /// disk and the index of the active one. The active collection is always present
 /// (it has been saved at least once), so it's added if a brand-new one isn't yet.
 pub(crate) fn set_collections(ui: &AppWindow, app: &App) {
@@ -385,18 +404,28 @@ pub(crate) fn refresh(
             locked: it.locked,
             selected: i == app.selected,
             browser: it._source.type_id() == "browser_source",
+            tip: it.name.starts_with(crate::TIP_SOURCE_PREFIX),
             is_group: it.is_group,
             child: it.parent.is_some(),
             collapsed: it.collapsed,
             slot: row_slot,
+            marked: app.marked.contains(&it._source.as_raw()),
         }
     }).collect();
     sources_m.set_vec(rows);
-    // Group names in this scene → the "Add to group" context-menu entries.
-    ui.set_src_menu_groups(std::rc::Rc::new(VecModel::from(
-        app.scenes[edit].items.iter().filter(|it| it.is_group)
-            .map(|it| SharedString::from(it.name.as_str())).collect::<Vec<_>>(),
-    )).into());
+    // Multi-select grouping summary (#24): count marked top-level leaves and detect
+    // the single-marked-group "add to existing" case, to drive the context menu.
+    let marked_set: std::collections::HashSet<usize> = app.marked.iter().copied().collect();
+    let marked_leaves = app.scenes[edit].items.iter()
+        .filter(|it| !it.is_group && it.parent.is_none() && marked_set.contains(&it._source.as_raw()))
+        .count();
+    let marked_groups: Vec<&str> = app.scenes[edit].items.iter()
+        .filter(|it| it.is_group && marked_set.contains(&it._source.as_raw()))
+        .map(|it| it.name.as_str()).collect();
+    ui.set_marked_count(marked_leaves as i32);
+    ui.set_marked_group(SharedString::from(
+        if marked_groups.len() == 1 && marked_leaves >= 1 { marked_groups[0] } else { "" },
+    ));
     let items = &app.scenes[edit].items;
     // Transform overlay: groups + top-level sources are transformable; grouped
     // children are not (their box is group-local), so they get no selection box (#24).

@@ -829,6 +829,18 @@ pub fn available_video_encoders() -> Vec<(String, String)> {
     out
 }
 
+/// A per-user, writable directory for libobs module config — most importantly the
+/// obs-browser CEF disk cache. Created if missing. `%APPDATA%\FramDrop\obs` on
+/// Windows; `None` (→ libobs default / NULL) when the var is unset or unwritable, so
+/// startup still proceeds. Without this the cache lands next to the exe and fails
+/// when that's read-only (Program Files), blanking every browser source.
+fn module_config_dir() -> Option<String> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+    let dir = std::path::Path::new(&base).join("FramDrop").join("obs");
+    std::fs::create_dir_all(&dir).ok()?;
+    dir.to_str().map(|s| s.to_string())
+}
+
 /// The libobs engine. One instance at a time; tears down on drop.
 pub struct Engine {
     tracked: RefCell<Vec<*mut obs::obs_source_t>>,
@@ -843,7 +855,20 @@ impl Engine {
     pub fn new(cfg: &VideoConfig) -> Result<Engine, String> {
         unsafe {
             let locale = cstr("en-US");
-            if !obs::obs_startup(locale.as_ptr(), std::ptr::null(), std::ptr::null_mut()) {
+            // obs-browser (CEF) stores its disk cache / GPUCache under
+            // obs_module_config_path(). Passing NULL here makes that resolve relative
+            // to the working directory (…\bin\64bit\obs-browser\), which is read-only
+            // in an installed build under Program Files — CEF then can't create its
+            // cache and every browser source renders blank. (It works from the dev run
+            // script only because that launches out of a writable tree.) Point libobs
+            // at a per-user writable dir so browser sources render in installed builds.
+            let module_config = module_config_dir();
+            let module_config_c = module_config
+                .as_deref()
+                .and_then(|p| std::ffi::CString::new(p).ok());
+            let module_config_ptr =
+                module_config_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            if !obs::obs_startup(locale.as_ptr(), module_config_ptr, std::ptr::null_mut()) {
                 return Err("obs_startup failed".into());
             }
 

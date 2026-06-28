@@ -22,7 +22,11 @@ param(
     [switch]$Installer,
     [switch]$NoZip,
     [switch]$NoBrowser,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # The UPI tip-server companion crate (#40). Bundled as framedrop-server.exe next
+    # to framdrop.exe so FramDrop can launch it as a sidecar. Defaults to the sibling
+    # layout (…\Documents\tipfolder\framedrop-server); override if yours differs.
+    [string]$TipServerDir = "$(Split-Path -Parent (Split-Path -Parent $PSScriptRoot))\tipfolder\framedrop-server"
 )
 $ErrorActionPreference = "Stop"
 
@@ -74,6 +78,26 @@ Copy-Item "$Deps\*.dll" "$Stage\bin\64bit\" -Force
 Copy-Item $Exe "$Stage\bin\64bit\framdrop.exe" -Force
 Copy-Item "$Run\bin\64bit\obs-ffmpeg-mux.exe"  "$Stage\bin\64bit\" -Force
 Copy-Item "$Run\bin\64bit\obs-nvenc-test.exe"  "$Stage\bin\64bit\" -Force
+
+# 5b. The UPI tip-server sidecar (#40). Built from its own crate and dropped next to
+#     framdrop.exe (FramDrop resolves it as a sibling of its own exe). Optional: warn
+#     and continue if the crate isn't present so the rest of the build still packages.
+if (Test-Path "$TipServerDir\Cargo.toml") {
+    if (-not $SkipBuild) {
+        Write-Host "Building tip server ($TipServerDir)..."
+        & "$env:USERPROFILE\.cargo\bin\cargo.exe" build --release --manifest-path "$TipServerDir\Cargo.toml"
+        if ($LASTEXITCODE -ne 0) { throw "tip-server build failed" }
+    }
+    $TipExe = "$TipServerDir\target\release\framedrop-server.exe"
+    if (Test-Path $TipExe) {
+        Copy-Item $TipExe "$Stage\bin\64bit\framedrop-server.exe" -Force
+        Write-Host "Bundled tip server -> bin\64bit\framedrop-server.exe"
+    } else {
+        Write-Warning "framedrop-server.exe not found at $TipExe; tip overlay will be unavailable in this build."
+    }
+} else {
+    Write-Warning "Tip-server crate not found at $TipServerDir; skipping (pass -TipServerDir to set it). Tip overlay will be unavailable."
+}
 
 # 6. Optionally drop the CEF / browser-source runtime to slim the build.
 if ($NoBrowser) {
